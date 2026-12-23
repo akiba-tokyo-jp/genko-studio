@@ -129,6 +129,20 @@ void draw_prims(Image& part, const Box& area, const Ctx& ctx) {
                 if (it != frames.end()) frame = it->second;
             }
         }
+        const Json* pid = core::dict_get(prim, "id");
+        const bool is_auto_rough = pid != nullptr && pid->is_string() && pid->get<std::string>().rfind("ar_", 0) == 0;
+        if (is_auto_rough) {
+            if (frame == nullptr) continue;  // skip orphaned auto-rough figures whose panel was replaced
+            if (ctx.mode == "proof") {
+                const bool panel_adopted = frame->panel &&
+                                           core::py_truthy(core::py_get(core::py_or(core::py_get(*frame->panel, "adopted"), Json::object()), "art"));
+                const bool has_art_layer = std::any_of(page.layers.begin(), page.layers.end(), [&](const core::Layer& l) {
+                    return l.visible && l.kind == core::LayerKind::Placed && l.role != core::LayerRole::Draft &&
+                           l.role != core::LayerRole::Name && l.frame_id && *l.frame_id == frame->id && l.asset.has_value();
+                });
+                if (panel_adopted || has_art_layer) continue;  // hide auto-rough mannequins over adopted art in proof / review.html
+            }
+        }
         Image sheet;
         if (frame != nullptr) sheet = Image::create("RGBA", Size{area.width(), area.height()}, Ink{0, 0, 0, 0});
         Image& target = frame != nullptr ? sheet : part;

@@ -437,6 +437,48 @@ Json generic_tool() {
     return Json::object({{"label", "未登録のツール"}, {"sizes_px", generic_sizes()}, {"supports", generic_supports()}});
 }
 
+Json builtin_tools() {
+    const Json gemini_sizes = Json::array({Json::array({1408, 1408}),
+                                           Json::array({1216, 1600}),
+                                           Json::array({1600, 1216}),
+                                           Json::array({1088, 1920}),
+                                           Json::array({1920, 1088}),
+                                           Json::array({2176, 960}),
+                                           Json::array({960, 2176})});
+    const Json gemini_supports =
+        Json::object({{"references", true}, {"edit", true}, {"mask", false}, {"seed", false}, {"control_3dpose", false}});
+    return Json::object({
+        {"google:nano-banana",
+         Json::object({{"label", "Nano Banana / Gemini 画像生成 (2K)"},
+                       {"sizes_px", gemini_sizes},
+                       {"target_pixels", 2097152},
+                       {"supports", gemini_supports},
+                       {"builtin", true}})},
+        {"google:gemini-image",
+         Json::object({{"label", "Gemini 2.5 / 3 画像生成 (2K)"},
+                       {"sizes_px", gemini_sizes},
+                       {"target_pixels", 2097152},
+                       {"supports", gemini_supports},
+                       {"builtin", true}})},
+        {"openai:gpt-image-1",
+         Json::object({{"label", "ChatGPT / OpenAI gpt-image-1"},
+                       {"sizes_px", Json::array({Json::array({1024, 1024}), Json::array({1536, 1024}), Json::array({1024, 1536})})},
+                       {"target_pixels", 1572864},
+                       {"supports", Json::object({{"references", true}, {"edit", true}, {"mask", true}, {"seed", false}, {"control_3dpose", false}})},
+                       {"builtin", true}})},
+        {"bfl:flux-pro",
+         Json::object({{"label", "FLUX.1 / FLUX.2 Pro"},
+                       {"sizes_px", Json::array({Json::array({1408, 1408}),
+                                                 Json::array({1216, 1664}),
+                                                 Json::array({1664, 1216}),
+                                                 Json::array({1024, 1792}),
+                                                 Json::array({1792, 1024})})},
+                       {"target_pixels", 2097152},
+                       {"supports", Json::object({{"references", true}, {"edit", true}, {"mask", true}, {"seed", true}, {"control_3dpose", true}})},
+                       {"builtin", true}})},
+    });
+}
+
 Json load_tools(const fs::path& config) {
     const auto data = read_json_quietly(config / "tools.json");
     return data && data->is_object() ? *data : Json::object();
@@ -444,16 +486,23 @@ Json load_tools(const fs::path& config) {
 
 std::pair<std::optional<std::string>, Json> get_tool(const fs::path& config, const std::optional<std::string>& tool_id) {
     if (tool_id && !tool_id->empty()) {
-        const Json data = load_tools(config);
-        if (const Json* found = core::get(data, *tool_id); found != nullptr && found->is_object()) {
+        const auto merge_tool = [](const Json& found) {
             Json out = generic_tool();
-            for (const auto& [key, value] : found->items()) out[key] = value;
+            for (const auto& [key, value] : found.items()) out[key] = value;
             Json supports = generic_supports();
-            if (const Json* given = core::get(*found, "supports"); given != nullptr && given->is_object()) {
+            if (const Json* given = core::get(found, "supports"); given != nullptr && given->is_object()) {
                 for (const auto& [key, value] : given->items()) supports[key] = value;
             }
             out["supports"] = std::move(supports);
-            return {*tool_id, out};
+            return out;
+        };
+        const Json data = load_tools(config);
+        if (const Json* found = core::get(data, *tool_id); found != nullptr && found->is_object()) {
+            return {*tool_id, merge_tool(*found)};
+        }
+        const Json builtins = builtin_tools();
+        if (const Json* found = core::get(builtins, *tool_id); found != nullptr && found->is_object()) {
+            return {*tool_id, merge_tool(*found)};
         }
     }
     return {std::nullopt, generic_tool()};

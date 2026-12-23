@@ -180,11 +180,36 @@ std::vector<Figure> region_figures(const core::Json& panel) {
     return figures;
 }
 
-std::pair<Json, Json> plan(const core::Document& doc, const core::Page& page) {
+std::pair<Json, Json> plan(const core::Document& doc, const core::Page& page, Options options) {
+    if (doc.studio.is_object()) {
+        const Json policy = core::py_or(py_get(doc.studio, "policy"), Json::object());
+        if (policy.is_object()) {
+            options.move_misread = options.move_misread || py_truthy(py_get(policy, "move_misread"));
+            options.skip_art_fx = options.skip_art_fx || py_truthy(py_get(policy, "skip_art_fx"));
+        }
+    }
     Json ops = Json::array();
     Json notes = Json::array();
     const std::vector<const core::StoryLine*> lines = doc.story_for_page(page.index);
-    for (const core::Frame* frame : page.leaf_frames()) {
+    const auto all_leaves = page.leaf_frames();
+    std::optional<std::array<double, 4>> page_edge;
+    if (!all_leaves.empty()) {
+        std::array<double, 4> edge{std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity(),
+                                   -std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity()};
+        for (const core::Frame* lf : all_leaves) {
+            edge[0] = std::min(edge[0], lf->rect.x.value());
+            edge[1] = std::min(edge[1], lf->rect.y.value());
+            edge[2] = std::max(edge[2], lf->rect.x.value() + lf->rect.width.value());
+            edge[3] = std::max(edge[3], lf->rect.y.value() + lf->rect.height.value());
+        }
+        page_edge = edge;
+    }
+    const Json bible_doc = doc.studio.is_object() ? core::py_or(py_get(doc.studio, "bible_doc"), Json::object()) : Json::object();
+    const bool bible_border_overlap =
+        core::truthy_at(core::py_or(py_get(bible_doc, "style"), Json::object()), "allow_border_overlap");
+    const bool page_border_overlap = page.plan && core::truthy_at(*page.plan, "allow_border_overlap");
+
+    for (const core::Frame* frame : all_leaves) {
         const Json panel = frame->panel && py_truthy(*frame->panel) ? *frame->panel : Json::object();
         std::vector<Figure> figs = region_figures(panel);
         if (!figs.empty() && regions_stale(panel)) {
@@ -194,14 +219,44 @@ std::pair<Json, Json> plan(const core::Document& doc, const core::Page& page) {
             figs.clear();
         }
         std::vector<const core::StoryLine*> in_frame;
+        std::vector<Box> other_frame_boxes;
         for (const core::StoryLine* line : lines) {
-            if (line->frame_id && *line->frame_id == frame->id) in_frame.push_back(line);
+            if (line->frame_id && *line->frame_id == frame->id) {
+                in_frame.push_back(line);
+            } else {
+                other_frame_boxes.push_back(Box{line->x_mm.value(), line->y_mm.value(), line->w_mm.value(), line->h_mm.value()});
+            }
         }
         if (!figs.empty() && !in_frame.empty()) {
             const Box rect{frame->rect.x.value(), frame->rect.y.value(), frame->rect.width.value(), frame->rect.height.value()};
+            const bool allow_over = bible_border_overlap || page_border_overlap || core::truthy_at(panel, "allow_border_overlap");
+            letter::Room over_room;
+            over_room.page = page_edge;
+            over_room.max_over_mm = allow_over ? 14.0 : letter::kOverMm;
+            for (const core::Frame* other_lf : all_leaves) {
+                if (other_lf->id != frame->id) {
+                    over_room.neighbours.push_back(Box{other_lf->rect.x.value() + 2.0, other_lf->rect.y.value() + 2.0,
+                                                       std::max(0.0, other_lf->rect.width.value() - 4.0),
+                                                       std::max(0.0, other_lf->rect.height.value() - 4.0)});
+                }
+            }
+            over_room.taken = &other_frame_boxes;
+            const letter::Room* room_ptr = allow_over ? &over_room : nullptr;
+
+            std::vector<Box> current_boxes;
+            current_boxes.reserve(in_frame.size());
+            for (const core::StoryLine* l : in_frame) {
+                current_boxes.push_back(Box{l->x_mm.value(), l->y_mm.value(), l->w_mm.value(), l->h_mm.value()});
+            }
             std::vector<Box> placed;
-            for (const core::StoryLine* line : in_frame) {
-                const Box box{line->x_mm.value(), line->y_mm.value(), line->w_mm.value(), line->h_mm.value()};
+            for (std::size_t li = 0; li < in_frame.size(); ++li) {
+                const core::StoryLine* line = in_frame[li];
+                const Box box = current_boxes[li];
+                std::vector<Box> others;
+                others.reserve(in_frame.size());
+                for (std::size_t oi = 0; oi < in_frame.size(); ++oi) {
+                    if (oi != li) others.push_back(current_boxes[oi]);
+                }
                 const std::string who = py_str(core::py_or(py_get(line->style.is_object() ? line->style : Json::object(), "speaker_id"), Json("")));
                 const Figure* speaker = nullptr;
                 for (const Figure& f : figs) {
@@ -222,15 +277,45 @@ std::pair<Json, Json> plan(const core::Document& doc, const core::Page& page) {
                 const std::string head_text = text::head(line->text, 20);
                 const Json from = Json::array({rounded(line->x_mm, 1), rounded(line->y_mm, 1)});
                 if (misread && !covers) {
+                    const auto spot = letter::find_spot(rect, {line->w_mm.value(), line->h_mm.value()}, placed, figs, speaker_id, std::nullopt, room_ptr);
+                    if (options.move_misread && spot && !spot->second) {
+                        const Box moved = spot->first;
+                        Json move = Json::object({{"op", "move_line"}, {"id", line->id}, {"x_mm", rounded(moved[0], 2)}, {"y_mm", rounded(moved[1], 2)}});
+                        if (speaker != nullptr && tailed(*line)) {
+                            const auto tip = letter::tail_to(moved, box_of(speaker->head), line->balloon.empty() ? "speech" : line->balloon);
+                            if (tip) move["tail"] = Json::array({rounded((*tip)[0], 2), rounded((*tip)[1], 2)});
+                        }
+                        ops.push_back(std::move(move));
+                        notes.push_back(Json::object({{"kind", "move_line"},
+                                                      {"frame_id", frame->id},
+                                                      {"line", head_text},
+                                                      {"from", from},
+                                                      {"to", Json::array({rounded(moved[0], 1), rounded(moved[1], 1)})},
+                                                      {"why", "話していない人の顔のほうが近かったため話者の近くへ移動した"}}));
+                        current_boxes[li] = moved;
+                        placed.push_back(moved);
+                        continue;
+                    }
                     // (nearer another face than the speaker's: suggested, not moved)
-                    const auto spot = letter::find_spot(rect, {line->w_mm.value(), line->h_mm.value()}, placed, figs, speaker_id);
                     Json note = Json::object({{"kind", "suggest_move"}, {"frame_id", frame->id}, {"line", head_text}, {"line_id", line->id}, {"from", from},
                                               {"why", "話していない人の顔のほうが近い。絵を見て、読み違えるなら move_line で動かす（自動では動かしていない）"}});
                     if (spot && !spot->second) note["to"] = Json::array({rounded(spot->first[0], 1), rounded(spot->first[1], 1)});
                     notes.push_back(std::move(note));
                 }
                 if (covers) {
-                    const auto spot = letter::find_spot(rect, {line->w_mm.value(), line->h_mm.value()}, placed, figs, speaker_id);
+                    auto spot = letter::find_spot(rect, {line->w_mm.value(), line->h_mm.value()}, placed, figs, speaker_id, std::nullopt, room_ptr);
+                    // Fallback: search the full 360-degree panel grid (including allow_border_overlap room when enabled, avoiding
+                    // all sibling lines & faces without reading-order lock) so lines trapped by SFX/balloons escape cleanly.
+                    if (!spot || spot->second) {
+                        std::array<double, 2> anchor{box[0] + box[2] * 0.5, box[1] + box[3] * 0.5};
+                        const Json sfx_at = py_get(panel, "sfx_at");
+                        if (line->balloon == "sfx" && sfx_at.is_array() && sfx_at.size() == 2) {
+                            anchor = {rect[0] + rect[2] * std::clamp(core::to_float(sfx_at[0]), 0.0, 1.0),
+                                      rect[1] + rect[3] * std::clamp(core::to_float(sfx_at[1]), 0.0, 1.0)};
+                        }
+                        const auto free_spot = letter::find_spot(rect, {line->w_mm.value(), line->h_mm.value()}, others, figs, speaker_id, anchor, room_ptr);
+                        if (free_spot && !free_spot->second) spot = free_spot;
+                    }
                     if (spot && !spot->second) {
                         const Box moved = spot->first;
                         Json move = Json::object({{"op", "move_line"}, {"id", line->id}, {"x_mm", rounded(moved[0], 2)}, {"y_mm", rounded(moved[1], 2)}});
@@ -241,6 +326,7 @@ std::pair<Json, Json> plan(const core::Document& doc, const core::Page& page) {
                         ops.push_back(std::move(move));
                         notes.push_back(Json::object({{"kind", "move_line"}, {"frame_id", frame->id}, {"line", head_text}, {"from", from},
                                                       {"to", Json::array({rounded(moved[0], 1), rounded(moved[1], 1)})}, {"why", "顔にかかっていた"}}));
+                        current_boxes[li] = moved;
                         placed.push_back(moved);
                         continue;
                     }
@@ -318,6 +404,13 @@ std::pair<Json, Json> plan(const core::Document& doc, const core::Page& page) {
                 continue;
             }
             if (std::any_of(done.begin(), done.end(), [&word](const Json& d) { return core::py_equals(d, Json(word)); })) continue;
+            if (options.skip_art_fx && py_truthy(py_get(core::py_or(py_get(panel, "adopted"), Json::object()), "art"))) {
+                notes.push_back(Json::object({{"kind", "fx_skipped_in_art"},
+                                              {"frame_id", frame->id},
+                                              {"word", word},
+                                              {"why", "skip_art_fx: 採用済みの絵と二重にならないよう仕上げスタンプを省略した"}}));
+                continue;
+            }
             auto [layer_ops, layer_id] = fx_layer(page, ops, frame, word);
             for (Json& op : layer_ops) ops.push_back(std::move(op));
             const std::string gone = "絵に同じ記号がもう描かれていたら delete_layer（id " + layer_id + "）で消す";
@@ -347,6 +440,29 @@ std::pair<Json, Json> plan(const core::Document& doc, const core::Page& page) {
                 if (std::none_of(unique.begin(), unique.end(), [&a](const Json& u) { return core::py_equals(u, a); })) unique.push_back(a);
             }
             ops.push_back(Json::object({{"op", "set_panel"}, {"page", page.index.json()}, {"frame_id", frame->id}, {"set", Json::object({{"fx_done", unique}})}}));
+        }
+    }
+    // Auto-delete temporary `ar_*` 3D rough figures once panels have adopted art or become orphaned.
+    {
+        const auto leaves = page.leaf_frames();
+        for (const Json& prim : core::iterate(page.prims)) {
+            const Json id = py_get(prim, "id");
+            if (!id.is_string() || id.get<std::string>().rfind("ar_", 0) != 0) continue;
+            const Json fid = py_get(prim, "frame_id");
+            const core::Frame* host = nullptr;
+            if (fid.is_string()) {
+                for (const core::Frame* lf : leaves) {
+                    if (lf->id == fid.get<std::string>()) {
+                        host = lf;
+                        break;
+                    }
+                }
+            }
+            const bool adopted = host != nullptr && host->panel &&
+                                 py_truthy(py_get(core::py_or(py_get(*host->panel, "adopted"), Json::object()), "art"));
+            if (host == nullptr || adopted) {
+                ops.push_back(Json::object({{"op", "delete_prim"}, {"page", page.index.json()}, {"id", id}}));
+            }
         }
     }
     if (page.stage != "finish") ops.push_back(Json::object({{"op", "advance"}, {"page", page.index.json()}, {"to", "finish"}}));

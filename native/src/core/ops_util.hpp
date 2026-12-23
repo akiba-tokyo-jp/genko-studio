@@ -56,6 +56,14 @@ LayerRole stroke_role(const std::string& layer_name);
 // ops._gated: strict gates or a studio (agents' books) enforce the name → art → finish order.
 bool gated(const Document& doc);
 
+// studio.policy.allow_draft_art: allows placing draft art images onto LayerRole::Draft before name approval.
+bool allow_draft_art(const Document& doc);
+
+// studio.policy.autonomy == "review_at_end": allows autonomous draft-to-finish progression without intermediate human
+// gate approvals (without forging human approvals in audit.jsonl), deferring human review to the end before export.
+bool review_at_end(const Document& doc);
+bool page_named_or_autonomy(const Document& doc, const Page& page);
+
 // A layer kept off the print: the name, a draft, or one set exportable: false (strict_gates lets anyone draw on it before the
 // name is approved — CommandBus's check_strict).
 bool kept_off_print(const Layer& layer);

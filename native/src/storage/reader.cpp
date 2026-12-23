@@ -109,7 +109,7 @@ constexpr std::array<std::string_view, 21> kLineKeys{"id", "page_index", "text",
                                                      "style", "tails",
                                                      // type@1 (PC5 G-0)
                                                      "native_type"};
-constexpr std::array<std::string_view, 56> kLayerKeys{
+constexpr std::array<std::string_view, 57> kLayerKeys{
     "id", "role", "kind", "visible", "exportable", "strokes", "raster_relpath", "fill_rgb", "lpi", "density",
     "region", "opacity", "material_id", "angle", "title", "blend", "clip", "lock_alpha", "locked", "panel_clip",
     "panel_each", "patches", "tone", "parent_id", "asset", "mask", "color", "reference", "fill", "adjust", "effect",
@@ -129,7 +129,9 @@ constexpr std::array<std::string_view, 56> kLayerKeys{
     // PC5 I-b (groups@1)
     "group",
     // PC5 I-a (layer-locks@1, blend-channels@1)
-    "lock_all", "lock_nest", "blend_channels"};
+    "lock_all", "lock_nest", "blend_channels",
+    // buchinuki@1
+    "above_frames"};
 constexpr std::array<std::string_view, 5> kPlacedOnlyKeys{"frame_id", "placement_mm", "fit", "clip_to", "finish"};
 constexpr std::array<std::string_view, 5> kMaskKeys{"enabled", "asset",
                                                     // masks@1 (PC3)
@@ -1202,6 +1204,7 @@ core::Layer Reader::read_layer(const Json& data, const std::string& at) {
     layer.locked = to_bool(data, "locked", false);
     layer.panel_clip = to_bool(data, "panel_clip", true);
     layer.panel_each = to_bool(data, "panel_each", false);
+    layer.above_frames = to_bool(data, "above_frames", false);
     layer.tone = dict_if_truthy(data, "tone");
     // (any value, as Python's _layer_from_dict keeps it: set_layer stores the op's "parent" as it is given)
     if (const Json* parent = find(data, "parent_id")) layer.parent_id = *parent;

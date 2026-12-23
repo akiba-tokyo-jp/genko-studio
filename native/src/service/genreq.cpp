@@ -5,12 +5,14 @@
 #include <cmath>
 
 #include "core/frames.hpp"
+#include "core/ops_util.hpp"
 #include "core/poses.hpp"
 #include "core/pyconv.hpp"
 #include "core/pynum.hpp"
 #include "core/pyops.hpp"
 #include "core/studio.hpp"
 #include "formats/pillow_save.hpp"
+#include "render/draw.hpp"
 #include "render/text/fonts.hpp"
 #include "service/blocking.hpp"
 #include "service/briefs.hpp"
@@ -19,6 +21,7 @@
 #include "service/fxwords.hpp"
 #include "service/guide.hpp"
 #include "service/book.hpp"
+#include "service/preview.hpp"
 #include "service/pyfmt.hpp"
 #include "service/service_util.hpp"
 #include "service/sheets.hpp"
@@ -173,17 +176,56 @@ Json tool_sizes(double aspect, const Json& sizes) {
     return out;
 }
 
-Json size_block(const Num& width_mm, const Num& height_mm, double pad_mm, const Num& dpi, const Json& tool, const Json& mode) {
+std::optional<Json> crop01_for_aspects(double img_aspect, double target_aspect) {
+    if (img_aspect <= 0.0 || target_aspect <= 0.0) return std::nullopt;
+    if (std::abs(std::log(img_aspect / target_aspect)) <= 0.0198) return std::nullopt;
+    if (img_aspect > target_aspect) {
+        const double w = target_aspect / img_aspect;
+        return Json::array({core::py_round((1.0 - w) / 2.0, 4), 0.0, core::py_round(w, 4), 1.0});
+    }
+    const double h = img_aspect / target_aspect;
+    return Json::array({0.0, core::py_round((1.0 - h) / 2.0, 4), 1.0, core::py_round(h, 4)});
+}
+
+render::Image letterbox_guide(const Json& tool_px, const Json& crop01) {
+    const auto wh = core::int_tuple(tool_px);
+    const double tw = std::max(64.0, static_cast<double>(wh.at(0)));
+    const double th = std::max(64.0, static_cast<double>(wh.at(1)));
+    const double scale = 512.0 / std::max(tw, th);
+    const int w = std::max(64, static_cast<int>(core::py_round_int(tw * scale)));
+    const int h = std::max(64, static_cast<int>(core::py_round_int(th * scale)));
+    render::Image img = render::Image::create("RGB", render::Size{w, h}, render::Ink{46, 48, 54});
+    const std::vector<double> c = core::unpack_floats(crop01, 4);
+    const double x0 = c[0] * w;
+    const double y0 = c[1] * h;
+    const double x1 = (c[0] + c[2]) * w;
+    const double y1 = (c[1] + c[3]) * h;
+    render::Draw draw(img);
+    draw.rectangle(render::BoxF{x0, y0, x1 - 1, y1 - 1}, render::Ink{255, 255, 255}, render::Ink{220, 45, 45}, 2);
+    return img;
+}
+
+Json size_block(const Num& width_mm, const Num& height_mm, double pad_mm, const Num& dpi, const Json& tool, const Json& mode,
+                std::int64_t target_pixels, bool known_tool) {
     const double box_w = width_mm.value() + 2 * pad_mm;
     const double box_h = height_mm.value() + 2 * pad_mm;
     const double aspect = box_w / box_h;
     const Json print_px = Json::array({core::py_round_int(box_w / 25.4 * dpi.value()), core::py_round_int(box_h / 25.4 * dpi.value())});
+    const Json sizes = tool_sizes(aspect, util::item(tool, "sizes_px"));
     Json block = Json::object({{"frame_mm", Json::array({core::py_round(width_mm, 2).json(), core::py_round(height_mm, 2).json()})},
                                {"pad_mm", pad_mm},
                                {"aspect", aspect_text(aspect)},
-                               {"suggested_px", suggested_px(aspect)},
-                               {"tool_sizes", tool_sizes(aspect, util::item(tool, "sizes_px"))},
+                               {"suggested_px", suggested_px(aspect, target_pixels)},
+                               {"tool_sizes", sizes},
                                {"print_px", Json::object({{"dpi", dpi.json()}, {"px", print_px}})}});
+    if (known_tool && !sizes.empty()) {
+        const auto wh = core::int_tuple(sizes[0]["px"]);
+        if (wh.size() == 2 && wh[0] > 0 && wh[1] > 0) {
+            if (const auto crop = crop01_for_aspects(static_cast<double>(wh[0]) / static_cast<double>(wh[1]), aspect)) {
+                block["suggested_crop01"] = *crop;
+            }
+        }
+    }
     if (core::py_equals(mode, Json("upscale"))) block["suggested_px"] = print_px;
     return block;
 }
@@ -478,9 +520,42 @@ std::vector<std::string> panel_refs(const core::Document& doc, const storage::As
     };
     for (const Json& cid : cast) {
         const Json* ch = chars.find(cid);
+        bool has_char_ref = false;
         for (const Json& ref : core::iterate(py_get(ch != nullptr ? *ch : Json::object(), "refs", Json::array()))) {
             if (!core::is_one_of(py_get(ref, "kind"), {"face", "sheet"})) continue;
-            if (const auto data = asset_bytes(store, py_get(ref, "asset", Json("")))) put("refs/" + py_str(cid) + "_" + py_str(ref["kind"]) + ".png", *data);
+            if (const auto data = asset_bytes(store, py_get(ref, "asset", Json("")))) {
+                put("refs/" + py_str(cid) + "_" + py_str(ref["kind"]) + ".png", *data);
+                has_char_ref = true;
+            }
+        }
+        // In autonomous review_at_end mode, fall back to the top-ranked character sheet candidate before human lock.
+        if (!has_char_ref && core::review_at_end(doc) && cid.is_string()) {
+            const Json pools = util::or_dict(py_get(doc.studio, "character_candidates"));
+            const std::string key = cid.get<std::string>();
+            if (pools.contains(key) && pools[key].is_array() && !pools[key].empty()) {
+                std::vector<Json> pool = core::iterate(pools[key]);
+                std::stable_sort(pool.begin(), pool.end(), [](const Json& a, const Json& b) {
+                    const Json ra = py_get(util::or_dict(py_get(a, "metrics")), "rank", Json(0));
+                    const Json rb = py_get(util::or_dict(py_get(b, "metrics")), "rank", Json(0));
+                    return core::py_less(ra, rb);
+                });
+                const Json& best = pool.front();
+                if (const auto data = asset_bytes(store, py_get(best, "asset", Json("")))) {
+                    put("refs/" + key + "_sheet.png", *data);
+                    if (core::truthy_at(best, "face_box01")) {
+                        try {
+                            const std::vector<double> fb = core::unpack_floats(best["face_box01"], 4);
+                            const render::Image sheet_img = open_picture(*data);
+                            const int x0 = std::clamp(static_cast<int>(core::py_round_int(fb[0] * sheet_img.width())), 0, sheet_img.width() - 1);
+                            const int y0 = std::clamp(static_cast<int>(core::py_round_int(fb[1] * sheet_img.height())), 0, sheet_img.height() - 1);
+                            const int x1 = std::clamp(static_cast<int>(core::py_round_int((fb[0] + fb[2]) * sheet_img.width())), x0 + 1, sheet_img.width());
+                            const int y1 = std::clamp(static_cast<int>(core::py_round_int((fb[1] + fb[3]) * sheet_img.height())), y0 + 1, sheet_img.height());
+                            put("refs/" + key + "_face.png", formats::png_bytes(sheet_img.crop(render::Box{x0, y0, x1, y1})));
+                        } catch (const std::exception&) {
+                        }
+                    }
+                }
+            }
         }
     }
     const Json location = location_of(doc, py_get(panel, "location_id"));
@@ -513,8 +588,14 @@ std::vector<std::string> panel_refs(const core::Document& doc, const storage::As
     return names;
 }
 
-std::optional<std::pair<std::string, std::string>> previous_art(const core::Document& doc, const storage::AssetStore& store,
-                                                                const core::Frame& frame) {
+struct PriorArt {
+    std::string bytes;
+    std::string label;
+    bool same_location = false;
+};
+
+std::optional<PriorArt> previous_art(const core::Document& doc, const storage::AssetStore& store,
+                                     const core::Frame& frame, const std::vector<Json>& cast) {
     const Json panel = frame.panel ? *frame.panel : Json::object();
     std::vector<const core::Page*> pages;
     for (const auto& p : doc.pages) pages.push_back(p.get());
@@ -531,18 +612,76 @@ std::optional<std::pair<std::string, std::string>> previous_art(const core::Docu
         }
     }
     if (at == order.size() || at == 0) return std::nullopt;
-    const auto [before_page, before] = order[at - 1];
-    const Json other = before->panel ? *before->panel : Json::object();
-    if (!core::truthy_at(panel, "location_id") || !core::py_equals(py_get(other, "location_id"), py_get(panel, "location_id"))) return std::nullopt;
-    const Json adopted = py_get(util::or_dict(py_get(other, "adopted")), "art");
-    for (const Json& c : core::iterate(py_get(other, "candidates", Json::array()))) {
-        if (!core::py_equals(py_get(c, "id"), adopted)) continue;
-        if (const auto data = asset_bytes(store, py_get(c, "asset", Json("")))) {
-            return std::pair{*data, before_page->index.repr() + " ページ " + py_str(core::py_or(py_get(other, "slot"), Json(before->id)))};
+    const auto adopted_bytes = [&store](const Json& other) -> std::optional<std::string> {
+        const Json adopted = py_get(util::or_dict(py_get(other, "adopted")), "art");
+        if (!py_truthy(adopted)) return std::nullopt;
+        for (const Json& c : core::iterate(py_get(other, "candidates", Json::array()))) {
+            if (!core::py_equals(py_get(c, "id"), adopted)) continue;
+            return asset_bytes(store, py_get(c, "asset", Json("")));
         }
         return std::nullopt;
+    };
+    // Pass 1: search backward across prior panels (even across cutaway panels) for the most recent adopted panel in the same location.
+    if (core::truthy_at(panel, "location_id")) {
+        for (std::size_t j = at; j-- > 0;) {
+            const auto [before_page, before] = order[j];
+            const Json other = before->panel ? *before->panel : Json::object();
+            if (!core::py_equals(py_get(other, "location_id"), py_get(panel, "location_id"))) continue;
+            if (const auto data = adopted_bytes(other)) {
+                return PriorArt{*data, before_page->index.repr() + " ページ " + py_str(core::py_or(py_get(other, "slot"), Json(before->id))), true};
+            }
+        }
+    }
+    // Pass 2: fallback to the most recent adopted panel on the same or previous page sharing at least one cast member.
+    if (!cast.empty()) {
+        const core::Page* cur_page = order[at].first;
+        for (std::size_t j = at; j-- > 0;) {
+            const auto [before_page, before] = order[j];
+            if (cur_page->index.value() - before_page->index.value() > 1.5) break;
+            const Json other = before->panel ? *before->panel : Json::object();
+            bool shared = false;
+            for (const Json& oc : core::iterate(py_get(other, "characters", Json::array()))) {
+                if (!oc.is_object()) continue;
+                const Json oc_id = py_get(oc, "id");
+                if (std::any_of(cast.begin(), cast.end(), [&oc_id](const Json& cid) { return core::py_equals(cid, oc_id); })) {
+                    shared = true;
+                    break;
+                }
+            }
+            if (!shared) continue;
+            if (const auto data = adopted_bytes(other)) {
+                return PriorArt{*data, before_page->index.repr() + " ページ " + py_str(core::py_or(py_get(other, "slot"), Json(before->id))), false};
+            }
+        }
     }
     return std::nullopt;
+}
+
+std::optional<std::string> page_context_png(const core::Document& doc, const core::Page& pg, const core::Frame& target) {
+    bool has_neighbor_art = false;
+    for (const core::Frame* other : pg.leaf_frames()) {
+        if (other->id == target.id) continue;
+        const Json other_panel = other->panel && py_truthy(*other->panel) ? *other->panel : Json::object();
+        if (py_truthy(py_get(util::or_dict(py_get(other_panel, "adopted")), "art"))) {
+            has_neighbor_art = true;
+            break;
+        }
+    }
+    if (!has_neighbor_art) return std::nullopt;
+    try {
+        render::Image page_img = open_picture(service::preview(doc, pg.index.json(), "proof", Json(768), Json())).convert("RGB");
+        const double sx = static_cast<double>(page_img.width()) / std::max(1.0, pg.spec.width_mm.value());
+        const double sy = static_cast<double>(page_img.height()) / std::max(1.0, pg.spec.height_mm.value());
+        const double x0 = target.rect.x.value() * sx;
+        const double y0 = target.rect.y.value() * sy;
+        const double x1 = (target.rect.x.value() + target.rect.width.value()) * sx;
+        const double y1 = (target.rect.y.value() + target.rect.height.value()) * sy;
+        render::Draw draw(page_img);
+        draw.rectangle(render::BoxF{x0, y0, x1, y1}, std::nullopt, render::Ink{220, 40, 40}, 3);
+        return guide::to_png(page_img);
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
 }
 
 std::vector<guide::Box> mask_rects(const core::Frame& frame, const Json& regions) {
@@ -680,6 +819,37 @@ namespace {
 // nearest the panel's shape: the image covers the box, its middle is the box) when the request names a known tool,
 // else the request's suggested size (the image is the box, as the other guides). The `control` block, or null, and
 // the note to say first.
+render::Image sketch2d_from_figures(const render::Image& figures) {
+    const render::Image rgb = figures.mode() == "RGB" ? figures : figures.convert("RGB");
+    const int w = rgb.width();
+    const int h = rgb.height();
+    const std::string raw = rgb.tobytes();
+    const std::string edges = rgb.convert("L").filter(render::Filter::find_edges()).tobytes();
+    std::string out(static_cast<std::size_t>(w) * h * 3, static_cast<char>(255));
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const std::size_t idx = static_cast<std::size_t>(y) * w + x;
+            const auto r = static_cast<unsigned char>(raw[idx * 3]);
+            const auto g = static_cast<unsigned char>(raw[idx * 3 + 1]);
+            const auto b = static_cast<unsigned char>(raw[idx * 3 + 2]);
+            const bool fg = (static_cast<int>(r) + g + b) >= 15;
+            const auto e = static_cast<unsigned char>(edges[idx]);
+            if (e >= 26) {
+                const int ink = std::max(36, 175 - static_cast<int>(e));
+                out[idx * 3] = static_cast<char>(ink);
+                out[idx * 3 + 1] = static_cast<char>(ink + 4);
+                out[idx * 3 + 2] = static_cast<char>(std::min(255, ink + 12));
+            } else if (fg) {
+                // Soft pastel wash over white paper so multi-person overlapping limbs stay distinguishable without dark CG shading.
+                out[idx * 3] = static_cast<char>(std::min(255, (255 * 4 + static_cast<int>(r)) / 5));
+                out[idx * 3 + 1] = static_cast<char>(std::min(255, (255 * 4 + static_cast<int>(g)) / 5));
+                out[idx * 3 + 2] = static_cast<char>(std::min(255, (255 * 4 + static_cast<int>(b)) / 5));
+            }
+        }
+    }
+    return render::Image::frombytes("RGB", rgb.size(), out);
+}
+
 Json control_guides(const core::Page& page, const core::Frame& frame, const NumBox& rect, const Json& panel, const guide::GenBox& box,
                     const Json* tool, std::map<std::string, std::string>& files, std::string& note) {
     const std::vector<Json> people = figure_guide::panel_prims(page, frame);
@@ -690,7 +860,12 @@ Json control_guides(const core::Page& page, const core::Frame& frame, const NumB
     }
     std::array<int, 2> px = box.px;
     bool cover = false;
+    bool supports_3dpose = true;
     if (tool != nullptr) {
+        const Json supports = py_get(*tool, "supports", Json::object());
+        if (supports.is_object() && supports.contains("control_3dpose") && !py_truthy(supports["control_3dpose"])) {
+            supports_3dpose = false;
+        }
         const Json sizes = tool_sizes(box.width / box.height, util::item(*tool, "sizes_px"));
         if (!sizes.empty()) {
             const auto wh = core::int_tuple(sizes[0]["px"]);
@@ -704,8 +879,19 @@ Json control_guides(const core::Page& page, const core::Frame& frame, const NumB
     const std::string size = std::to_string(px[0]) + "×" + std::to_string(px[1]);
     const std::size_t count = people.empty() ? cast.size() : people.size();
     if (!people.empty()) {
-        files["guides/figures.png"] = guide::to_png(figure_guide::figures(page, people, view));
+        const render::Image shaded = figure_guide::figures(page, people, view);
         files["guides/regions.png"] = guide::to_png(figure_guide::regions(page, people, view));
+        if (!supports_3dpose) {
+            files["guides/sketch2d.png"] = guide::to_png(sketch2d_from_figures(shaded));
+            note = "guides/sketch2d.png はこのコマの人物のポーズ・体格・向き・重なりを白紙に鉛筆線で起こした 2D アタリ（" + size +
+                   " px）。このツールは 3D ポーズ制御を持たないため、黒背景の 3D 陰影画ではなく白地の sketch2d.png を構図・ポーズの参考にし、線の画風は絵柄見本に合わせる";
+            return Json::object({{"pose", "guides/sketch2d.png"},
+                                 {"regions", "guides/regions.png"},
+                                 {"px", Json::array({px[0], px[1]})},
+                                 {"people", count},
+                                 {"strength", 1}});
+        }
+        files["guides/figures.png"] = guide::to_png(shaded);
         note = "guides/figures.png はこのコマの人物のポーズ・体格・向き・重なり（顔の無い 3D の人形を黒地に人ごとの色で、ページのカメラと光で描いたもの。" +
                size + " px）。画像ツールに 3D メッシュのポーズの制御があれば制御画像にする（例: PS5 AI Anima は controlnet lllite_3dpose、"
                "control_image_id に guides/figures.png を上げた id、control_strength 1、CFG 1）。出力はちょうど " + size +
@@ -743,6 +929,12 @@ Pack build(const core::Document& doc, const fs::path& project, Options o) {
     const auto [found_id, tool_spec] = studio::get_tool(core::poses::config_dir(), o.tool.is_string() ? std::optional<std::string>(o.tool.get<std::string>()) : std::nullopt);
     Json tool_id = found_id ? Json(*found_id) : Json();
     if (from_lock && tool_id.is_null()) tool_id = o.tool;  // fixed by the pilot page even when tools.json does not describe it
+    std::int64_t target_pixels = kTargetPixels;
+    if (py_truthy(o.megapixels)) {
+        target_pixels = std::clamp<std::int64_t>(core::py_round_int(core::to_float(o.megapixels) * 1048576.0), 65536, 16777216);
+    } else if (tool_spec.contains("target_pixels") && tool_spec["target_pixels"].is_number()) {
+        target_pixels = std::clamp<std::int64_t>(core::to_int(tool_spec["target_pixels"]), 65536, 16777216);
+    }
     const storage::AssetStore store(project);
     std::map<std::string, std::string> files;
     std::vector<std::string> notes;
@@ -758,10 +950,23 @@ Pack build(const core::Document& doc, const fs::path& project, Options o) {
         const auto [pg, frame] = page_frame(doc, o.page, o.frame_id);
         expression = pg->spec.expression;
         const Json panel = frame->panel && py_truthy(*frame->panel) ? *frame->panel : Json::object();
-        box_size = size_block(frame->rect.width, frame->rect.height, kPadMm, dpi, tool_spec, o.mode);
+        double panel_pad_mm = kPadMm;
+        if (panel.is_object() && panel.contains("overflow_pad_mm") && panel["overflow_pad_mm"].is_number()) {
+            panel_pad_mm = std::clamp(core::to_float(panel["overflow_pad_mm"]), 0.0, 60.0);
+        }
+        box_size = size_block(frame->rect.width, frame->rect.height, panel_pad_mm, dpi, tool_spec, o.mode, target_pixels, found_id.has_value());
+        if (found_id.has_value() && box_size.contains("suggested_crop01") && !box_size["tool_sizes"].empty()) {
+            const auto wh = core::int_tuple(box_size["tool_sizes"][0]["px"]);
+            const double target_aspect = (frame->rect.width.value() + 2 * panel_pad_mm) / (frame->rect.height.value() + 2 * panel_pad_mm);
+            if (wh.size() == 2 && wh[0] > 0 && wh[1] > 0 &&
+                std::abs(std::log((static_cast<double>(wh[0]) / static_cast<double>(wh[1])) / target_aspect)) > 0.30) {
+                files["guides/letterbox.png"] = guide::to_png(letterbox_guide(box_size["tool_sizes"][0]["px"], box_size["suggested_crop01"]));
+                notes.push_back("コマの縦横比とツールの出力サイズが大きく異なる。guides/letterbox.png の白い枠内に主要な構図を収め、取り込み時は take_panel_art の crop01: \"auto\"（または size.suggested_crop01）で切り抜く");
+            }
+        }
         // guides are drawn at the ~1 MP size, also for upscale requests (whose suggested size is the print size)
-        const Json px = suggested_px((frame->rect.width.value() + 2 * kPadMm) / (frame->rect.height.value() + 2 * kPadMm));
-        const guide::GenBox box = guide::GenBox::for_frame(*frame, kPadMm, {static_cast<int>(px[0].get<std::int64_t>()), static_cast<int>(px[1].get<std::int64_t>())});
+        const Json px = suggested_px((frame->rect.width.value() + 2 * panel_pad_mm) / (frame->rect.height.value() + 2 * panel_pad_mm));
+        const guide::GenBox box = guide::GenBox::for_frame(*frame, panel_pad_mm, {static_cast<int>(px[0].get<std::int64_t>()), static_cast<int>(px[1].get<std::int64_t>())});
         const auto keep = guide::keepout_boxes(doc, *pg, *frame);
         std::vector<Json> boxes01;
         for (const auto& [rect, why] : keep) {
@@ -771,6 +976,38 @@ Pack build(const core::Document& doc, const fs::path& project, Options o) {
         auto [made, more] = panel_prompt(doc, *pg, *frame, boxes01, o.instruction);
         prompt = std::move(made);
         notes.insert(notes.end(), more.begin(), more.end());
+        const bool has_override = core::truthy_at(util::or_dict(py_get(panel, "gen")), "prompt_override");
+        if (!has_override && found_id.has_value() && box_size.contains("suggested_crop01")) {
+            const std::vector<double> c = core::unpack_floats(box_size["suggested_crop01"], 4);
+            const auto fmt2 = [](double v) {
+                char buf[16];
+                std::snprintf(buf, sizeof(buf), "%.2f", v);
+                return std::string(buf);
+            };
+            if (c[3] < 0.90) {
+                const int cut_pct = static_cast<int>(std::lround(c[1] * 100.0));
+                const int keep_pct = static_cast<int>(std::lround(c[3] * 100.0));
+                const std::string band = "y=" + fmt2(c[1]) + ".." + fmt2(c[1] + c[3]);
+                prompt["ja"] = prompt["ja"].get<std::string>() + " 構図の余白指定: 上下それぞれ約" + std::to_string(cut_pct) +
+                               "%がコマ枠に合わせて中央トリミングされるため、人物の頭・顔など主要な被写体は中央" + std::to_string(keep_pct) +
+                               "%の高さ（" + band + "）の内側に収める。";
+                prompt["en"] = prompt["en"].get<std::string>() + " FRAMING MARGIN: About " + std::to_string(cut_pct) +
+                               "% from the top and " + std::to_string(cut_pct) +
+                               "% from the bottom will be center-cropped to fit the wide panel; keep all heads, faces, and key subjects inside the central " +
+                               std::to_string(keep_pct) + "% vertical band (" + band + ").";
+            } else if (c[2] < 0.90) {
+                const int cut_pct = static_cast<int>(std::lround(c[0] * 100.0));
+                const int keep_pct = static_cast<int>(std::lround(c[2] * 100.0));
+                const std::string band = "x=" + fmt2(c[0]) + ".." + fmt2(c[0] + c[2]);
+                prompt["ja"] = prompt["ja"].get<std::string>() + " 構図の余白指定: 左右それぞれ約" + std::to_string(cut_pct) +
+                               "%がコマ枠に合わせて中央トリミングされるため、人物の頭・顔など主要な被写体は中央" + std::to_string(keep_pct) +
+                               "%の幅（" + band + "）の内側に収める。";
+                prompt["en"] = prompt["en"].get<std::string>() + " FRAMING MARGIN: About " + std::to_string(cut_pct) +
+                               "% from the left and " + std::to_string(cut_pct) +
+                               "% from the right will be center-cropped to fit the tall panel; keep all heads, faces, and key subjects inside the central " +
+                               std::to_string(keep_pct) + "% horizontal band (" + band + ").";
+            }
+        }
         for (const Json& c : core::iterate(py_get(panel, "characters", Json::array()))) {
             if (c.is_object()) cast.push_back(py_get(c, "id"));
         }
@@ -821,10 +1058,21 @@ Pack build(const core::Document& doc, const fs::path& project, Options o) {
             notes.push_back("複数人物のコマ: まず全体を作り、似ていない人物だけを一人ずつ inpaint で直す（steps を参照）");
         }
         if (mode == "new") {
-            if (const auto before = previous_art(doc, store, *frame)) {  // (the same scene's panel before: people, clothes and props carry on)
-                files["refs/previous_panel.png"] = before->first;
-                refs.push_back("refs/previous_panel.png");
-                notes.push_back("refs/previous_panel.png は同じ場面の直前のコマ（" + before->second + "）。人物の服装・持ち物・背景をそろえる。構図は真似しない");
+            if (const auto before = previous_art(doc, store, *frame, cast)) {
+                if (before->same_location) {
+                    files["refs/previous_panel.png"] = before->bytes;
+                    refs.push_back("refs/previous_panel.png");
+                    notes.push_back("refs/previous_panel.png は同じ場面の直前のコマ（" + before->label + "）。人物の服装・持ち物・背景をそろえる。構図は真似しない");
+                } else {
+                    files["guides/previous_cast.png"] = before->bytes;
+                    notes.push_back("guides/previous_cast.png は同じ登場人物が出る直近の採用コマ（" + before->label + "）。顔立ち・髪・服装・線の太さをそろえる");
+                }
+            }
+            if (purpose == "panel_art") {
+                if (const auto ctx = page_context_png(doc, *pg, *frame)) {
+                    files["guides/page_context.png"] = *ctx;
+                    notes.push_back("guides/page_context.png はこのページで既に採用された周囲のコマ（赤枠がこれから描くこのコマ）。隣のコマと線の太さ・ベタとトーンの量・明暗の調子をそろえる");
+                }
             }
         }
         if (py_truthy(locked) && core::truthy_at(locked, "reference") && !core::py_equals(py_get(locked, "page"), pg->index.json()) &&
@@ -863,7 +1111,7 @@ Pack build(const core::Document& doc, const fs::path& project, Options o) {
         if (ch.is_null()) throw RequestError("登場人物 " + py_str(o.character_id) + " はない", "/character_id");
         Json v = book_vocab(doc, doc.spec.expression);
         v["style"] = artwork(v["style"]);
-        box_size = size_block(Num(160.0), Num(240.0), 0.0, dpi, tool_spec, o.mode);
+        box_size = size_block(Num(160.0), Num(240.0), 0.0, dpi, tool_spec, o.mode, target_pixels, found_id.has_value());
         box_size["frame_mm"] = Json();
         prompt = Json::object({{"ja", v["style"]["ja"].get<std::string>() + "キャラクター設定画。" + character_ja(ch, Json(), v) +
                                           "。同じ人物の正面・横・後ろの全身と、顔のアップ。無地の背景、ポーズは自然に立つ。"},
@@ -892,7 +1140,7 @@ Pack build(const core::Document& doc, const fs::path& project, Options o) {
         if (location.is_null()) throw RequestError("場所 " + py_str(o.location_id) + " はない", "/location_id");
         Json v = book_vocab(doc, doc.spec.expression);
         v["style"] = artwork(v["style"]);
-        box_size = size_block(Num(240.0), Num(160.0), 0.0, dpi, tool_spec, o.mode);
+        box_size = size_block(Num(240.0), Num(160.0), 0.0, dpi, tool_spec, o.mode, target_pixels, found_id.has_value());
         box_size["frame_mm"] = Json();
         const Json id = util::item(location, "id");
         const Json name = py_get(location, "name", id);
@@ -979,11 +1227,19 @@ Pack build(const core::Document& doc, const fs::path& project, Options o) {
                                     {"references_sheet", sheet ? Json("guides/references_sheet.png") : Json()},
                                     {"source", source},
                                     {"mask", mask}});
-    // (the people's guides: named only when they are there, so a request without them is as before, byte for byte)
+    // (the people's guides and optional context guides: named only when they are there, so a request without them is as before, byte for byte)
     if (files.count("guides/figures.png") != 0) files_json["figures"] = "guides/figures.png";
+    if (files.count("guides/sketch2d.png") != 0) files_json["sketch2d"] = "guides/sketch2d.png";
     if (files.count("guides/regions.png") != 0) files_json["regions"] = "guides/regions.png";
-    if (files.count("guides/figures.png") != 0) {
-        Json order = Json::array({"guides/figures.png"});
+    if (files.count("guides/page_context.png") != 0) files_json["page_context"] = "guides/page_context.png";
+    if (files.count("guides/previous_cast.png") != 0) files_json["previous_cast"] = "guides/previous_cast.png";
+    if (files.count("guides/letterbox.png") != 0) files_json["letterbox"] = "guides/letterbox.png";
+    const char* pose_guide = files.count("guides/figures.png") != 0
+                                 ? "guides/figures.png"
+                                 : (files.count("guides/sketch2d.png") != 0 ? "guides/sketch2d.png" : nullptr);
+    if (pose_guide != nullptr) {
+        Json order = Json::array({pose_guide});
+        if (files.count("guides/letterbox.png") != 0) order.push_back("guides/letterbox.png");
         if (sheet) order.push_back("guides/references_sheet.png");
         for (const std::string& r : ordered_refs) order.push_back(r);
         files_json["image_order"] = std::move(order);

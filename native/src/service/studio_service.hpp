@@ -99,11 +99,13 @@ public:
     // --- art: requests, imports, candidates (studio_art.cpp) ------------------------------------------------------------
     ToolResult render(const Json& a);
     ToolResult generation_request(const Json& a);
+    ToolResult page_requests(const Json& a);
     ToolResult import_images(const Json& a);
     ToolResult candidates(const Json& a);
     ToolResult review_candidates(const Json& a);
     ToolResult adopt(const Json& a);
     ToolResult take_panel_art(const Json& a);
+    ToolResult take_page_art(const Json& a);
     ToolResult report_regions(const Json& a);
     ToolResult finish_page(const Json& a);
     ToolResult derive(const Json& a);

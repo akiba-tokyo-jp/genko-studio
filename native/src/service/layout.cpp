@@ -371,6 +371,28 @@ Json clear_page(Work& work, std::size_t at, const std::string& agent) {
     const core::Page& page = work.doc.page(at);
     Json ops = Json::array();
     for (const core::StoryLine* line : work.doc.story_for_page(page.index)) ops.push_back(Json::object({{"op", "delete_line"}, {"id", line->id}}));
+    // Auto-clean `ar_*` 3D rough figures and their traced pencil strokes when a page is replaced (`submit_name(replace=true)`).
+    bool had_auto_rough = false;
+    for (const Json& prim : core::iterate(page.prims)) {
+        const Json id = core::py_get(prim, "id");
+        if (id.is_string() && id.get<std::string>().rfind("ar_", 0) == 0) {
+            ops.push_back(Json::object({{"op", "delete_prim"}, {"page", page.index.json()}, {"id", id}}));
+            had_auto_rough = true;
+        }
+    }
+    if (had_auto_rough) {
+        for (const core::Layer& layer : page.layers) {
+            if (layer.role == core::LayerRole::Name && layer.strokes && !layer.strokes->items.empty()) {
+                for (std::size_t si = layer.strokes->items.size(); si > 0; --si) {
+                    ops.push_back(Json::object({{"op", "delete_stroke"},
+                                                {"page", page.index.json()},
+                                                {"layer", "name"},
+                                                {"index", static_cast<std::int64_t>(si - 1)}}));
+                }
+                break;
+            }
+        }
+    }
     const core::Frame& root = page.frames.at(0);
     if (root.split_axis && *root.split_axis == "free") {  // (drawn panels are not merged: the page goes back to its basic frame)
         const core::Rect inner = page.inner_rect_mm(work.doc.start_side ? std::string_view(*work.doc.start_side) : std::string_view());

@@ -344,6 +344,7 @@ void set_layer_with(Document& doc, const Json& op) {
     }
     if (has(op, "panel_clip")) layer.panel_clip = py_truthy(op["panel_clip"]);
     if (has(op, "panel_each")) layer.panel_each = py_truthy(op["panel_each"]);
+    if (has(op, "above_frames")) layer.above_frames = py_truthy(op["above_frames"]);
     if (has(op, "title")) layer.title = py_truthy(op["title"]) ? py_str(op["title"]) : "";
     if (has(op, "parent")) {
         const Json& parent = op["parent"];
@@ -430,6 +431,10 @@ void add_layer(OpContext& c) {
     layer.exportable = true;
     // (a new drawing layer keeps each line in the panel it began in, as CLIP STUDIO's panel folders do)
     layer.panel_each = op.contains("panel_each") ? py_truthy(op["panel_each"]) : (kind_name == "pen" || kind_name == "paint");
+    if (op.contains("above_frames")) {
+        layer.above_frames = py_truthy(op["above_frames"]);
+        if (layer.above_frames && !op.contains("panel_clip")) layer.panel_clip = false;
+    }
     const Json* pattern_given = get(op, "pattern");  // (patterns@1, PC4 E3: Layer › New Fill Layer › Pattern…)
     const bool with_pattern = pattern_given != nullptr && !pattern_given->is_null();
     if (with_pattern && kind_name != "fill") throw OpError("pattern makes a fill layer (kind: fill)");
@@ -575,6 +580,7 @@ void set_layers(OpContext& c) {
         if (has(op, key)) fields[key] = op[key];
     }
     if (has(op, "lock_position")) fields["lock_position"] = op["lock_position"];  // (transform@1, PC3 C-d: レイヤーをロック…)
+    if (has(op, "above_frames")) fields["above_frames"] = op["above_frames"];
     for (const char* key : {"lock_all", "lock_nest"}) {  // (layer-locks@1, PC5 I-a: レイヤーをロック…'s すべて and 自動ネスト)
         if (has(op, key)) fields[key] = op[key];
     }

@@ -543,6 +543,77 @@ bool chosen(const Json& prim, const std::vector<Json>& ids) {
 
 // --- the ops ------------------------------------------------------------------------------------------------------
 
+// Domain 6.3: Declarative panel-relative 3D figure placement (`panel_place: {frame_id, shot?, pos?, scale?, facing?}`).
+void apply_panel_place(const Page& page, const Json& spec, Json& prim, bool has_pos, bool has_height, bool has_rot,
+                       std::optional<std::string>& frame_out) {
+    if (!spec.is_object()) throw OpError("コマ内の配置はオブジェクトで指定します");
+    const Json* fid = get(spec, "frame_id");
+    if (!truthy(fid)) throw OpError("コマ内の配置にはコマの指定が必要です");
+    const core::Frame& frame = core::frame_or_fail(page, *fid);
+    frame_out = frame.id;
+    const core::Rect& r = frame.rect;
+
+    double x01 = 0.50;
+    double y_extra = 0.0;
+    if (const Json* pos = get(spec, "pos"); truthy(pos)) {
+        if (pos->is_string()) {
+            const std::string p = pos->get<std::string>();
+            if (p == "left") x01 = 0.20;
+            else if (p == "left_third") x01 = 0.35;
+            else if (p == "center") x01 = 0.50;
+            else if (p == "right_third") x01 = 0.65;
+            else if (p == "right") x01 = 0.80;
+        } else if (pos->is_array() && pos->size() >= 2) {
+            x01 = std::clamp(core::to_float((*pos)[0]), -0.5, 1.5);
+            y_extra = (core::to_float((*pos)[1]) - 0.5) * r.height.value();
+        }
+    }
+
+    const std::string shot = truthy(get(spec, "shot")) ? core::py_str(*get(spec, "shot")) : std::string("MS");
+    double height_mul = 1.28;
+    double pelvis_y01 = 0.96;
+    if (shot == "ECU") {
+        height_mul = 3.10;
+        pelvis_y01 = 2.02;
+    } else if (shot == "CU") {
+        height_mul = 2.25;
+        pelvis_y01 = 1.60;
+    } else if (shot == "MCU") {
+        height_mul = 1.65;
+        pelvis_y01 = 1.24;
+    } else if (shot == "MS") {
+        height_mul = 1.28;
+        pelvis_y01 = 0.96;
+    } else if (shot == "FS") {
+        height_mul = 0.84;
+        pelvis_y01 = 0.54;
+    } else if (shot == "LS") {
+        height_mul = 0.55;
+        pelvis_y01 = 0.58;
+    } else if (shot == "ELS") {
+        height_mul = 0.32;
+        pelvis_y01 = 0.65;
+    }
+    const double scale = truthy(get(spec, "scale")) ? std::clamp(core::to_float(*get(spec, "scale")), 0.3, 2.5) : 1.0;
+    const double h_mm = std::clamp(r.height.value() * height_mul * scale, 10.0, 400.0);
+    if (!has_height) {
+        prim["size"] = Json::array({core::py_round(h_mm / 2.0, 2), core::py_round(h_mm, 2), core::py_round(h_mm / 4.0, 2)});
+    }
+    if (!has_pos) {
+        const double px = r.x.value() + r.width.value() * x01;
+        const double py = r.y.value() + r.height.value() * pelvis_y01 + y_extra;
+        prim["pos"] = Json::array({core::py_round(px, 2), core::py_round(py, 2), 0.0});
+    }
+    if (!has_rot && truthy(get(spec, "facing"))) {
+        const std::string facing = core::py_str(*get(spec, "facing"));
+        double yaw = 0.0;
+        if (facing == "left") yaw = -0.85;
+        else if (facing == "right") yaw = 0.85;
+        else if (facing == "back") yaw = 3.1416;
+        prim["rot"] = Json::array({0.0, core::py_round(yaw, 4), 0.0});
+    }
+}
+
 void add_figure(OpContext& c) {
     const std::size_t pi = core::require_page(c.doc, c.op);
     const Json* height_value = get(c.op, "height_mm");
@@ -557,6 +628,11 @@ void add_figure(OpContext& c) {
     prim["pos"] = vec(get_else(c.op, "pos", kPos), 3, "pos");
     prim["size"] = Json::array({height / 2, height, height / 4});
     prim["rot"] = vec(get_else(c.op, "rot", kRot), 3, "rot");
+    std::optional<std::string> placed_frame;
+    if (const Json* panel_place = get(c.op, "panel_place"); panel_place != nullptr && !panel_place->is_null()) {
+        apply_panel_place(c.doc.page(pi), *panel_place, prim, truthy(get(c.op, "pos")), truthy(height_value),
+                          truthy(get(c.op, "rot")), placed_frame);
+    }
     prim["body"] = body_of(get_else(c.op, "body", kNone));
     prim["joints"] = Json::object();
     prim["hands"] = Json::object();
@@ -613,6 +689,7 @@ void add_figure(OpContext& c) {
         }
     }
     attach_frame(page, c.op, prim);
+    if (placed_frame && !prim.contains("frame_id")) prim["frame_id"] = *placed_frame;
     core::require_finite(prim);
     if (partner) {
         if (const Json* frame = core::dict_get(prim, "frame_id"); frame != nullptr) (*partner)["frame_id"] = *frame;
@@ -741,6 +818,12 @@ void pose_figure(OpContext& c) {
     }
     if (const Json* hold = get(c.op, "hold"); hold != nullptr && !hold->is_null()) hold_into(prim, *hold);
     props_into(prim, c.op);
+    if (const Json* panel_place = get(c.op, "panel_place"); panel_place != nullptr && !panel_place->is_null()) {
+        std::optional<std::string> placed_frame;
+        apply_panel_place(page, *panel_place, prim, truthy(get(c.op, "pos")), truthy(get(c.op, "height_mm")),
+                          truthy(get(c.op, "rot")), placed_frame);
+        if (placed_frame && !truthy(get(c.op, "frame_id"))) prim["frame_id"] = *placed_frame;
+    }
     for (const char* key : {"rot", "pos"}) {
         if (const Json* v = get(c.op, key); v != nullptr && !v->is_null()) prim[key] = vec(*v, 3, key);
     }

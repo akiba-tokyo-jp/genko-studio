@@ -1,5 +1,7 @@
 #pragma once
 
+#include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -22,6 +24,10 @@ public:
 
     double number(const char* name) const;  // black, white, line_threshold, line_contrast, lpi, angle, face_light, smooth
     bool fm() const;                        // screen == "fm"
+    std::string mode() const;               // "steps" (default), "continuous", "grayscale"
+    std::string descreen() const;           // "gaussian" (default), "guided", "none"
+    bool hysteresis() const;                // hysteresis line tracking for thin/shadowed lines
+    std::string dot_shape() const;          // "round" (default), "square", "diamond", "ellipse", "line", "cross"
     const std::vector<double>& steps() const { return steps_; }
 
 private:
@@ -32,8 +38,8 @@ private:
 // screentone.line_mask: 255 where a pixel is part of a drawn line (dark, and darker than its neighbourhood).
 Image line_mask(const Image& grey, const Finish& finish, int dpi);
 
-// screentone.dots(coverage, size, dpi, lpi, angle, origin): 0 where ink goes, 255 elsewhere ("L").
-Image dots(double coverage, Size size, int dpi, double lpi, double angle, Point origin);
+// screentone.dots(coverage, size, dpi, lpi, angle, origin, shape): 0 where ink goes, 255 elsewhere ("L").
+Image dots(double coverage, Size size, int dpi, double lpi, double angle, Point origin, std::string_view shape = "round");
 // screentone.noise(coverage, size): the FM (Floyd–Steinberg) tone ("L").
 Image noise(double coverage, Size size);
 

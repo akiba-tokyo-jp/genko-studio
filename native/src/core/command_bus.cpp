@@ -95,6 +95,16 @@ bool word_key(std::string_view op, std::string_view key) { return op == "replace
 // given the public list's set_animation: an unknown key there, ignored, as Python says.
 bool timeline_key(std::string_view op, std::string_view key) { return op == "set_animation" && key == "work" && !public_animation_ops(); }
 
+// buchinuki@1 & declarative 3D panel placement: C++ native keys accepted without polluting Python's public ops_schema.
+bool buchinuki_or_place_key(std::string_view op, std::string_view key) {
+    if (key == "above_frames") {
+        return op == "add_layer" || op == "set_layer" || op == "set_layers" || op == "adopt_candidate" ||
+               op == "set_placement" || op == "place_asset";
+    }
+    if (key == "panel_place") return op == "add_figure" || op == "pose_figure";
+    return false;
+}
+
 // Python's _usage: the keys given that the op does not take, and how the op is written. (`channel`: the op's "channel"
 // is this build's own there — it names a channel or plate of its page: core::channel_target —, so not one of them; nor
 // PC2's own settings, own_setting.)
@@ -105,7 +115,7 @@ std::string usage(const Json& op, bool channel = false) {
     std::vector<std::string> strange;
     for (const auto& [key, value] : op.items()) {
         if (!schema->contains(key) && key != "op" && key != "area" && !key.starts_with("_") && !paper_key(op, key) &&
-            !stroke_colour_key(op, key) && !dab_key(name, key) && !pattern_key(name, key) && !fill_key(name, key) && !word_key(name, key) && !timeline_key(name, key) && !(key == "channel" && channel) &&
+            !stroke_colour_key(op, key) && !dab_key(name, key) && !pattern_key(name, key) && !fill_key(name, key) && !word_key(name, key) && !timeline_key(name, key) && !buchinuki_or_place_key(name, key) && !(key == "channel" && channel) &&
             !own_setting(op, name, key)) {
             strange.push_back(key);
         }
@@ -146,7 +156,7 @@ bool native_key(std::string_view op, std::string_view key) {
            timeline_key(op, key) ||  // (PC5 J-e1)
            // PC5 I-a (layer-locks@1, blend-channels@1): set_layer's and set_layers' locks, set_layer's channels
            ((op == "set_layer" || op == "set_layers") && (key == "lock_all" || key == "lock_nest")) ||
-           (op == "set_layer" && key == "blend_channels");
+           (op == "set_layer" && key == "blend_channels") || buchinuki_or_place_key(op, key);
 }
 
 // PC2 (SPEC COLOR-04): the settings of this build's own an op of Python's reads by what else it was given —
@@ -337,7 +347,9 @@ bool printed(const Layer& layer) { return layer.role != LayerRole::Name && layer
 std::vector<PagePtr> pages_named(const Document& doc, bool approved) {
     std::vector<PagePtr> out;
     for (std::size_t i = 0; i < doc.pages.size(); ++i) {
-        if (doc.pages[i] && !doc.is_deferred(i) && doc.pages[i]->name_ok == approved) out.push_back(doc.pages[i]);
+        if (!doc.pages[i] || doc.is_deferred(i)) continue;
+        const bool state = approved ? doc.pages[i]->name_ok : page_named_or_autonomy(doc, *doc.pages[i]);
+        if (state == approved) out.push_back(doc.pages[i]);
     }
     return out;
 }
@@ -827,8 +839,8 @@ void check_strict(const Document& doc, const Json& op_in, const Actor& actor) {
             bool touched = false;
             for (std::size_t i = 0; i < page->layers.size() && !touched; ++i) touched = printed(page->layers[i]) && taken(page->layers, i);
             if (!touched) continue;
-            if (!page->name_ok) throw OpError(name + " on a printed layer needs name_ok on page " + page->index.repr() + " (strict_gates)");
-            if (onto != nullptr && !onto->name_ok) throw OpError(name + " of a printed layer onto page " + onto->index.repr() + " needs name_ok there (strict_gates)");
+            if (!page_named_or_autonomy(doc, *page)) throw OpError(name + " on a printed layer needs name_ok on page " + page->index.repr() + " (strict_gates)");
+            if (onto != nullptr && !page_named_or_autonomy(doc, *onto)) throw OpError(name + " of a printed layer onto page " + onto->index.repr() + " needs name_ok there (strict_gates)");
         }
         return;
     }
@@ -849,11 +861,11 @@ void check_strict(const Document& doc, const Json& op_in, const Actor& actor) {
                 if (folder != nullptr && json_equals_string(*folder, layer.id)) drawn = printed(layer);
             }
         }
-        if (drawn && !page.name_ok) throw OpError(name + " on a printed layer needs name_ok on page " + page.index.repr() + " (strict_gates)");
+        if (drawn && !page_named_or_autonomy(doc, page)) throw OpError(name + " on a printed layer needs name_ok on page " + page.index.repr() + " (strict_gates)");
     }
     if (named && name == "advance" && json_equals_string(op_in.value("to", Json(nullptr)), "finish")) {
         const Page& page = page_of(op_in);
-        if (!page.art_ok) throw OpError("page " + page.index.repr() + ": finish needs the art approved (strict_gates)");
+        if (!page.art_ok && !review_at_end(doc)) throw OpError("page " + page.index.repr() + ": finish needs the art approved (strict_gates)");
     }
     if (named && one_of(name, {"merge_layers", "merge_visible", "set_layers", "move_layers", "group_layers"})) {
         const Page& page = page_of(op_in);
@@ -874,7 +886,7 @@ void check_strict(const Document& doc, const Json& op_in, const Actor& actor) {
         };
         const bool any_printed =
             std::any_of(page.layers.begin(), page.layers.end(), [&](const Layer& l) { return chosen(l) && printed(l); });
-        if (any_printed && !page.name_ok && (name == "merge_layers" || name == "merge_visible")) {
+        if (any_printed && !page_named_or_autonomy(doc, page) && (name == "merge_layers" || name == "merge_visible")) {
             throw OpError(name + " on a printed layer needs name_ok on page " + page.index.repr() + " (strict_gates)");
         }
         return;
@@ -883,7 +895,7 @@ void check_strict(const Document& doc, const Json& op_in, const Actor& actor) {
     // printed, a spot channel is)
     if (const auto target = channel_target(doc, op_in); named && target && target->kind == ChannelTarget::Kind::Channel) {
         const Page& page = page_of(op_in);
-        if (page.channels.at(target->index).kind == ChannelKind::Spot && !page.name_ok) {
+        if (page.channels.at(target->index).kind == ChannelKind::Spot && !page_named_or_autonomy(doc, page)) {
             throw OpError(name + " on a spot channel (printed) needs name_ok on page " + page.index.repr() + " (strict_gates)");
         }
         return;
@@ -910,7 +922,7 @@ void check_strict(const Document& doc, const Json& op_in, const Actor& actor) {
         }
         // (a layer that is not printed — the name, a draft, or one set exportable:false — may be drawn on before the
         // name is approved: trying a line out does not change the page)
-        if (target != nullptr && !kept_off_print(*target) && !page.name_ok) {
+        if (target != nullptr && !kept_off_print(*target) && !page_named_or_autonomy(doc, page)) {
             throw OpError(name + " on a printed layer needs name_ok on page " + page.index.repr() + " (strict_gates)");
         }
         return;
@@ -930,7 +942,7 @@ void check_strict(const Document& doc, const Json& op_in, const Actor& actor) {
                                                  // (PC6, the review of pc6-A's P2-2: a precise page's pixels, a CMYK or Lab page's)
                                                  (target->color_raster && !target->color_raster->empty()) ||
                                                  (target->ink_raster && !target->ink_raster->empty()));
-        if (drawn && printed(*target) && !target->exportable && !page.name_ok) {
+        if (drawn && printed(*target) && !target->exportable && !page_named_or_autonomy(doc, page)) {
             throw OpError("set_layer exportable on a drawn layer needs name_ok on page " + page.index.repr() +
                           " (strict_gates)");
         }
@@ -942,7 +954,7 @@ void check_strict(const Document& doc, const Json& op_in, const Actor& actor) {
                                                                                    : std::string();
         if (layer != "name" && layer != "draft" && !layer.empty()) {
             const Page& page = page_of(op);
-            if (!page.name_ok) {
+            if (!page_named_or_autonomy(doc, page)) {
                 throw OpError(name + " on " + layer + " needs name_ok on page " + page.index.repr() + " (strict_gates)");
             }
         }

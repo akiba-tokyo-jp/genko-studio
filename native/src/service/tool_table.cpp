@@ -26,9 +26,9 @@ struct Tool {
 // a work item's lease are not the book), as Python's.
 bool writing_tool(std::string_view name) {
     for (const char* w : {"use_style", "set_bible", "set_script", "submit_name", "apply_ops", "record_review", "record_chat_approval",
-                          "request_approval", "resolve_ticket", "request_fix", "ask_human", "undo", "generation_request", "import_images",
-                          "review_candidates", "adopt", "take_panel_art", "report_regions", "finish_page", "derive", "upscale", "import_name",
-                          "analyze_name", "propose_lines", "import_image"}) {
+                          "request_approval", "resolve_ticket", "request_fix", "ask_human", "undo", "generation_request", "page_requests",
+                          "import_images", "review_candidates", "adopt", "take_panel_art", "take_page_art", "report_regions", "finish_page",
+                          "derive", "upscale", "import_name", "analyze_name", "propose_lines", "import_image"}) {
         if (name == w) return true;
     }
     return false;
@@ -43,7 +43,8 @@ const std::vector<Tool>& tools() {
         std::vector<Tool> t;
         t.push_back({"projects", {}, &StudioService::projects});
         t.push_back({"create_project",
-                     {required("name"), required("title"), required("pages"), optional("spec_preset", "commercial-b4"), optional("binding", "right")},
+                     {required("name"), required("title"), required("pages"), optional("spec_preset", "commercial-b4"), optional("binding", "right"),
+                      optional("autonomy", none)},
                      &StudioService::create_project});
         t.push_back({"status", {required("project")}, &StudioService::status});
         t.push_back({"style_catalog", {optional("project", none), optional("style_id", none), optional("title", none)}, &StudioService::style_catalog});
@@ -60,8 +61,13 @@ const std::vector<Tool>& tools() {
         t.push_back({"generation_request",
                      {required("project"), optional("page", none), optional("frame_id", none), optional("character_id", none),
                       optional("location_id", none), optional("purpose", none), optional("mode", "new"), optional("parent", none),
-                      optional("tool", none), optional("instruction", none), optional("regions", none), optional("focus_character", none)},
+                      optional("tool", none), optional("instruction", none), optional("regions", none), optional("focus_character", none),
+                      optional("megapixels", none)},
                      &StudioService::generation_request});
+        t.push_back({"page_requests",
+                     {required("project"), required("page"), optional("mode", "new"), optional("tool", none), optional("megapixels", none),
+                      optional("only_pending", true)},
+                     &StudioService::page_requests});
         t.push_back({"import_images", {required("project"), required("request_id"), required("images"), optional("preview", true)},
                      &StudioService::import_images});
         t.push_back({"candidates",
@@ -73,15 +79,22 @@ const std::vector<Tool>& tools() {
         t.push_back({"adopt",
                      {required("project"), required("candidate_id"), optional("page", none), optional("frame_id", none), optional("to", "art"),
                       optional("fit", none), optional("offset_mm", none), optional("scale", none), optional("location_id", none),
-                      optional("regions", none), optional("upscale", true), optional("method", "genko"), optional("preview", true)},
+                      optional("regions", none), optional("upscale", true), optional("method", "genko"), optional("preview", true),
+                      optional("above_frames", none), optional("clip_to", none)},
                      &StudioService::adopt});
         t.push_back({"take_panel_art",
                      {required("project"), required("request_id"), required("image"), optional("regions", none), optional("upscale", true),
-                      optional("method", "genko"), optional("crop01", none)},
+                      optional("method", "genko"), optional("crop01", none), optional("above_frames", none), optional("clip_to", none)},
                      &StudioService::take_panel_art});
+        t.push_back({"take_page_art",
+                     {required("project"), required("page"), required("panels"), optional("upscale", true), optional("method", "genko"),
+                      optional("finish", false), optional("move_misread", false), optional("skip_art_fx", false)},
+                     &StudioService::take_page_art});
         t.push_back({"report_regions", {required("project"), required("page"), required("frame_id"), required("regions")},
                      &StudioService::report_regions});
-        t.push_back({"finish_page", {required("project"), required("page"), optional("commit", false)}, &StudioService::finish_page});
+        t.push_back({"finish_page",
+                     {required("project"), required("page"), optional("commit", false), optional("move_misread", false), optional("skip_art_fx", false)},
+                     &StudioService::finish_page});
         t.push_back({"preflight", {required("project"), optional("allow_fixture", false), optional("force", false)}, &StudioService::preflight});
         t.push_back({"check", {required("project"), optional("pages", none)}, &StudioService::check});
         t.push_back({"export",
@@ -113,7 +126,8 @@ const std::vector<Tool>& tools() {
         t.push_back({"set_bible", {required("project"), required("bible"), optional("commit", false)}, &StudioService::set_bible});
         t.push_back({"set_script", {required("project"), required("script"), optional("commit", false)}, &StudioService::set_script});
         t.push_back({"submit_name",
-                     {required("project"), required("plan"), optional("commit", false), optional("replace", false), optional("max_px", 1024)},
+                     {required("project"), required("plan"), optional("commit", false), optional("replace", false), optional("max_px", 1024),
+                      optional("auto_rough", false)},
                      &StudioService::submit_name});
         // コマ割り K3 (SPEC LAYOUT-01): the batch of layout ideas for a page (reads only)
         t.push_back({"layout_ideas",

@@ -96,6 +96,7 @@ struct Room {
     std::vector<Box> neighbours;
     const std::vector<Box>* taken = nullptr;  // the balloons placed on the page so far (Python's list, shared)
     std::size_t taken_count = static_cast<std::size_t>(-1);  // (only the first so many of them: a slice)
+    double max_over_mm = kOverMm;
     bool allows(const Box& box) const;
 };
 std::optional<std::pair<Box, bool>> find_spot(const Box& rect, std::array<double, 2> size, const std::vector<Box>& placed,

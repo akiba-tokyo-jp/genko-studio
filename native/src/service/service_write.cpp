@@ -18,6 +18,7 @@
 #include "core/error.hpp"
 #include "core/ids.hpp"
 #include "core/paths.hpp"
+#include "core/pose_library.hpp"
 #include "core/pyconv.hpp"
 #include "core/video.hpp"
 #include "core/pyops.hpp"
@@ -46,7 +47,7 @@ using core::py_truthy;
 namespace {
 
 constexpr const char* kBriefFromPlan[] = {"shot", "angle", "characters", "location_id", "time", "action", "emotion", "fx", "emphasis", "beat_ids"};
-constexpr const char* kBriefLater[] = {"props", "sfx_at", "bleed", "slant"};  // (plan fields added later: copied when given)
+constexpr const char* kBriefLater[] = {"props", "sfx_at", "bleed", "slant", "overflow", "overflow_pad_mm", "breakout_edges", "allow_border_overlap"};  // (plan fields added later: copied when given)
 
 void append(std::vector<Issue>& to, const std::vector<Issue>& more) { to.insert(to.end(), more.begin(), more.end()); }
 
@@ -98,6 +99,74 @@ std::string json_key(const Json& key) {
     return py_str(key);
 }
 
+// Domain 6.3: Automatic 3D pose placement + pencil line tracing onto the `name` layer from `plan.panels[].characters`.
+Json auto_rough_ops(const Json& page_index, const Json& plan, const layout::CompiledLayout& compiled) {
+    Json ops = Json::array();
+    Json fig_ids = Json::array();
+    const auto choose_pose = [](const std::string& pose_text, const std::string& action_text) -> std::pair<bool, std::string> {
+        const std::string text = pose_text + " " + action_text;
+        const auto has = [&text](const char* word) { return text.find(word) != std::string::npos; };
+        std::string want_cat;
+        if (has("走") || has("駆") || has("run") || has("dash")) want_cat = "run";
+        else if (has("歩") || has("walk")) want_cat = "walk";
+        else if (has("座") || has("椅子") || has("sit") || has("chair")) want_cat = "sit";
+        else if (has("指") || has("point")) want_cat = "gesture";
+        else if (has("驚") || has("泣") || has("怒") || has("笑")) want_cat = "emotion";
+        if (!want_cat.empty()) {
+            for (const Json& p : core::pose_library::library()["poses"]) {
+                if (!p.is_object() || core::pose_library::is_pair(p)) continue;
+                if (core::py_equals(py_get(p, "category"), Json(want_cat))) {
+                    return {true, py_str(p["id"])};
+                }
+            }
+        }
+        if (has("走") || has("run")) return {false, "run"};
+        if (has("歩") || has("walk")) return {false, "walk"};
+        if (has("座") || has("sit")) return {false, "sit"};
+        if (has("指") || has("point")) return {false, "point"};
+        return {false, "stand"};
+    };
+
+    std::size_t idx = 0;
+    for (const Json& panel : core::iterate(py_get(plan, "panels", Json::array()))) {
+        if (!panel.is_object()) continue;
+        const Json slot = py_get(panel, "slot");
+        const std::string* frame_id = slot.is_string() ? compiled.frame_of(slot.get<std::string>()) : nullptr;
+        if (frame_id == nullptr) continue;
+        const std::string action_text = py_str(py_get(panel, "action", Json("")));
+        for (const Json& ch : core::iterate(py_get(panel, "characters", Json::array()))) {
+            if (!ch.is_object()) continue;
+            const std::string fig_id = "ar_" + *frame_id + "_" + std::to_string(++idx);
+            const auto [is_lib, pose_name] = choose_pose(py_str(py_get(ch, "pose", Json(""))), action_text);
+            Json fig_op = Json::object({{"op", "add_figure"},
+                                        {"page", page_index},
+                                        {"id", fig_id},
+                                        {"panel_place",
+                                         Json::object({{"frame_id", *frame_id},
+                                                       {"shot", py_get(panel, "shot", Json("MS"))},
+                                                       {"pos", py_get(ch, "pos", Json("center"))},
+                                                       {"scale", py_get(ch, "scale", Json(1.0))},
+                                                       {"facing", py_get(ch, "facing", Json("front"))}})}});
+            if (is_lib) {
+                fig_op["pose_id"] = pose_name;
+            } else {
+                fig_op["preset"] = pose_name;
+            }
+            ops.push_back(std::move(fig_op));
+            fig_ids.push_back(fig_id);
+        }
+    }
+    if (!fig_ids.empty()) {
+        ops.push_back(Json::object({{"op", "trace_prims"},
+                                    {"page", page_index},
+                                    {"ids", std::move(fig_ids)},
+                                    {"layer", "name"},
+                                    {"kind", "pencil"},
+                                    {"width_mm", 0.35}}));
+    }
+    return ops;
+}
+
 // _compile_name(episode, page_index, plan, bible, script, replace): the plan's panels and balloons applied to `work`;
 // nothing (and the issues) when it cannot be.
 std::pair<std::optional<layout::CompiledLayout>, std::vector<Issue>> compile_name(Work& work, const Json& page_index, const Json& plan,
@@ -143,8 +212,9 @@ std::pair<std::optional<layout::CompiledLayout>, std::vector<Issue>> compile_nam
 ToolResult StudioService::set_bible(const Json& a) {
     const fs::path path = project_path(a["project"]);
     const Json& schema = studio::schema("bible@1");
-    const Json bible = studio::fill_nulls(a["bible"], schema);
+    Json bible = studio::fill_nulls(a["bible"], schema);
     std::vector<Issue> issues = studio::validate(bible, schema);
+    bible = studio::unfill_bible_extensions(bible, a["bible"]);
     if (!studio::has_errors(issues)) append(issues, lint::lint_bible(bible));
     if (studio::has_errors(issues) || !py_truthy(a["commit"])) {
         const auto count = static_cast<std::int64_t>(core::length(py_get(bible, "characters", Json::array())));
@@ -162,6 +232,11 @@ ToolResult StudioService::set_bible(const Json& a) {
                                           {"characters", characters},
                                           {"constraints", util::item(bible, "constraints")}}),
                             Json::object({{"op", "set_studio"}, {"bible_doc", doc}})});
+    if (bible.contains("style") && bible["style"].is_object() && core::truthy_at(bible["style"], "finish") && bible["style"]["finish"].is_object()) {
+        Json st = util::or_dict(py_get(session.doc().studio, "style"));
+        st["finish"] = bible["style"]["finish"];
+        ops.push_back(Json::object({{"op", "set_studio"}, {"style", std::move(st)}}));
+    }
     if (core::truthy_at(bible, "title")) ops.push_back(Json::object({{"op", "set_meta"}, {"title", bible["title"]}}));
     PyDict known;
     for (const Json& p : core::iterate(py_get(session.doc().studio, "props", Json::array()))) known.set(py_get(p, "id"), p);
@@ -223,10 +298,22 @@ ToolResult StudioService::submit_name(const Json& a) {
     if (studio::has_errors(issues)) return ToolResult(false, Json::object({{"committed", false}}), issues);
     const Json page_index = util::item(plan, "page");
     const bool replace = py_truthy(a["replace"]);
+    const bool want_auto_rough =
+        (a.contains("auto_rough") && py_truthy(a["auto_rough"])) ||
+        (doc.studio.is_object() && py_truthy(py_get(util::or_dict(py_get(doc.studio, "policy")), "auto_rough")));
     Work work{doc, Json::array()};
     auto [compiled, more] = compile_name(work, page_index, plan, *bible, *script, replace, actor_);
     append(issues, more);
     if (!compiled || studio::has_errors(issues)) return ToolResult(false, Json::object({{"committed", false}}), issues);
+    if (want_auto_rough) {
+        const Json rough_ops = auto_rough_ops(page_index, plan, *compiled);
+        if (!rough_ops.empty()) {
+            try {
+                work.apply(rough_ops, actor_);
+            } catch (const core::ApplyError&) {
+            }
+        }
+    }
     // komawari@1 (C): 単調さの警告 — after the others, never a stop
     append(issues, komawari::monotony(doc, page_index, plan, *script));
     Json panels = Json::object();
@@ -237,6 +324,7 @@ ToolResult StudioService::submit_name(const Json& a) {
     Json reading = Json::array();
     for (const std::string& slot : compiled->reading_order) reading.push_back(slot);
     Json data = Json::object({{"committed", false}, {"page", page_index}, {"reading_order", reading}, {"panels", std::move(panels)}});
+    if (want_auto_rough) data["auto_rough"] = true;
     const std::string png = preview(work.doc, page_index, "name", a["max_px"], plan);
     const fs::path out = path / "studio" / "reviews" / ("p" + util::zero3(page_index) + "_name.png");
     util::write_file(out, png);
@@ -245,7 +333,7 @@ ToolResult StudioService::submit_name(const Json& a) {
         Session session(path, actor_);
         auto [again, problems] = compile_name(session.work(), page_index, plan, *bible, *script, replace, actor_);
         if (!again || studio::has_errors(problems)) return ToolResult(false, Json::object({{"committed", false}}), problems);
-        Json ops = Json::array();
+        Json ops = want_auto_rough ? auto_rough_ops(page_index, plan, *again) : Json::array();
         for (const Json& panel : core::iterate(util::item(plan, "panels"))) {
             const Json slot = util::item(panel, "slot");
             const std::string* frame = slot.is_string() ? again->frame_of(slot.get<std::string>()) : nullptr;

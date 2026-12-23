@@ -11,7 +11,11 @@
 #include "core/pynum.hpp"
 #include "core/pyops.hpp"
 #include "formats/pillow_save.hpp"
+#include "render/matting.hpp"
 #include "render/png.hpp"
+#include "render/poisson.hpp"
+#include "render/segment/segment.hpp"
+#include "render/selection_ext.hpp"
 #include "service/guide.hpp"
 #include "service/service_util.hpp"
 #include "service/sheets.hpp"
@@ -199,9 +203,113 @@ Json metrics(const render::Image& image, const Json& request) {
     for (const Json& k : core::iterate(core::py_or(py_get(request, "keepout"), Json::array()))) keep.push_back(util::item(k, "box01"));
     if (!keep.empty()) out["keepout_busy"] = overall != 0.0 ? Json(core::py_round(density(edges, boxes_of(keep)) / overall, 3)) : Json(0.0);
     std::vector<Json> bodies;
-    for (const Json& f : core::iterate(core::py_or(py_get(request, "figures"), Json::array()))) bodies.push_back(util::item(f, "body01"));
+    const std::vector<Json> req_figs = core::iterate(core::py_or(py_get(request, "figures"), Json::array()));
+    for (const Json& f : req_figs) bodies.push_back(util::item(f, "body01"));
     if (!bodies.empty() && overall != 0.0) {
         out["guide_follow"] = core::py_round(core::py_min(3.0, density(edges, boxes_of(bodies)) / overall) / 3.0, 3);
+    }
+    if (!req_figs.empty() && size[0] >= 16 && size[1] >= 16) {
+        // Domain 6.2: Auto-detect candidate person & face bounding boxes (`suggested_regions`) by combining
+        // edge energy and superpixel saliency inside an expanded window around each requested figure prior.
+        const render::Image small_rgb_img = guide::fit_cover(image.convert("RGB"), size);
+        const std::size_t sw = static_cast<std::size_t>(small_rgb_img.width());
+        const std::size_t sh = static_cast<std::size_t>(small_rgb_img.height());
+        const std::string rgb_raw = small_rgb_img.tobytes();
+        render::segment::RgbImage seg_rgb(sw, sh);
+        for (std::size_t i = 0; i < sw * sh; ++i) {
+            seg_rgb.px[i] = {static_cast<float>(static_cast<unsigned char>(rgb_raw[i * 3])) / 255.0f,
+                             static_cast<float>(static_cast<unsigned char>(rgb_raw[i * 3 + 1])) / 255.0f,
+                             static_cast<float>(static_cast<unsigned char>(rgb_raw[i * 3 + 2])) / 255.0f};
+        }
+        const std::vector<float> sal = render::segment::saliency(seg_rgb);
+        const std::string edge_raw = edges.tobytes();
+        std::vector<float> energy(sw * sh, 0.0f);
+        for (std::size_t i = 0; i < sw * sh; ++i) {
+            const float e = static_cast<float>(static_cast<unsigned char>(edge_raw[i])) / 255.0f;
+            const float s = i < sal.size() ? sal[i] : 0.0f;
+            energy[i] = 0.55f * e + 0.45f * s;
+        }
+        const float thresh = std::max(0.18f, render::segment::otsu(energy) * 0.85f);
+        const auto refine_box = [&](const std::array<double, 4>& prior, double pad_share, bool is_body) -> std::pair<std::array<double, 4>, double> {
+            const double wx0 = std::clamp(prior[0] - prior[2] * pad_share, 0.0, 0.98);
+            const double wy0 = std::clamp(prior[1] - prior[3] * pad_share, 0.0, 0.98);
+            const double wx1 = std::clamp(prior[0] + prior[2] * (1.0 + pad_share), wx0 + 0.02, 1.0);
+            const double wy1 = std::clamp(prior[1] + prior[3] * (1.0 + pad_share), wy0 + 0.02, 1.0);
+            const int ix0 = std::clamp(static_cast<int>(std::floor(wx0 * static_cast<double>(sw))), 0, static_cast<int>(sw) - 1);
+            const int iy0 = std::clamp(static_cast<int>(std::floor(wy0 * static_cast<double>(sh))), 0, static_cast<int>(sh) - 1);
+            const int ix1 = std::clamp(static_cast<int>(std::ceil(wx1 * static_cast<double>(sw))), ix0 + 1, static_cast<int>(sw));
+            const int iy1 = std::clamp(static_cast<int>(std::ceil(wy1 * static_cast<double>(sh))), iy0 + 1, static_cast<int>(sh));
+            const int win_w = std::max(1, ix1 - ix0);
+            const int win_h = std::max(1, iy1 - iy0);
+            std::vector<int> col_hits(static_cast<std::size_t>(win_w), 0);
+            std::vector<int> row_hits(static_cast<std::size_t>(win_h), 0);
+            int hits = 0;
+            for (int y = iy0; y < iy1; ++y) {
+                for (int x = ix0; x < ix1; ++x) {
+                    if (energy[static_cast<std::size_t>(y) * sw + static_cast<std::size_t>(x)] >= thresh) {
+                        ++col_hits[static_cast<std::size_t>(x - ix0)];
+                        ++row_hits[static_cast<std::size_t>(y - iy0)];
+                        ++hits;
+                    }
+                }
+            }
+            const int win_area = std::max(1, win_w * win_h);
+            if (hits < std::max(6, win_area / 25)) {
+                return {prior, 0.45};
+            }
+            // Reject thin horizontal background lines (railings/horizons) at column outskirts by requiring sustained vertical support.
+            const int min_col = std::max(2, win_h / (is_body ? 8 : 12));
+            const int min_row = std::max(2, win_w / 14);
+            int min_x = ix1, max_x = ix0;
+            for (int x = ix0; x < ix1; ++x) {
+                if (col_hits[static_cast<std::size_t>(x - ix0)] >= min_col) {
+                    min_x = std::min(min_x, x);
+                    max_x = std::max(max_x, x + 1);
+                }
+            }
+            int min_y = iy1, max_y = iy0;
+            for (int y = iy0; y < iy1; ++y) {
+                if (row_hits[static_cast<std::size_t>(y - iy0)] >= min_row) {
+                    min_y = std::min(min_y, y);
+                    max_y = std::max(max_y, y + 1);
+                }
+            }
+            if (max_x <= min_x || max_y <= min_y) {
+                return {prior, 0.45};
+            }
+            const double dx = static_cast<double>(min_x) / static_cast<double>(sw);
+            const double dy = static_cast<double>(min_y) / static_cast<double>(sh);
+            const double dw = static_cast<double>(max_x - min_x) / static_cast<double>(sw);
+            const double dh = static_cast<double>(max_y - min_y) / static_cast<double>(sh);
+            // Blend 70% detected support with 30% structural prior and cap horizontal body inflation on wide shots.
+            const double bx = std::clamp(0.70 * dx + 0.30 * prior[0], 0.0, 0.96);
+            const double by = std::clamp(0.70 * dy + 0.30 * prior[1], 0.0, 0.96);
+            double bw = std::clamp(0.70 * dw + 0.30 * prior[2], 0.04, 1.0 - bx);
+            if (is_body) bw = std::min(bw, std::max(0.04, prior[2] * 1.28));
+            const double bh = std::clamp(0.70 * dh + 0.30 * prior[3], 0.04, 1.0 - by);
+            const double conf = std::clamp(0.50 + 0.45 * std::min(1.0, static_cast<double>(hits) / (win_area * 0.25)), 0.50, 0.95);
+            return {{bx, by, bw, bh}, conf};
+        };
+        Json suggested = Json::array();
+        for (const Json& f : req_figs) {
+            if (!f.is_object() || !core::truthy_at(f, "body01") || !core::truthy_at(f, "head01")) continue;
+            const auto b_vec = core::unpack_floats(f["body01"], 4);
+            const auto h_vec = core::unpack_floats(f["head01"], 4);
+            const auto [body_box, body_conf] = refine_box({b_vec[0], b_vec[1], b_vec[2], b_vec[3]}, 0.18, true);
+            const auto [head_box, head_conf] = refine_box({h_vec[0], h_vec[1], h_vec[2], h_vec[3]}, 0.22, false);
+            const Json ch = py_get(f, "char");
+            suggested.push_back(Json::object({{"kind", "person"},
+                                              {"char", ch},
+                                              {"box01", Json::array({core::py_round(body_box[0], 4), core::py_round(body_box[1], 4),
+                                                                     core::py_round(body_box[2], 4), core::py_round(body_box[3], 4)})},
+                                              {"confidence", core::py_round(body_conf, 2)}}));
+            suggested.push_back(Json::object({{"kind", "face"},
+                                              {"char", ch},
+                                              {"box01", Json::array({core::py_round(head_box[0], 4), core::py_round(head_box[1], 4),
+                                                                     core::py_round(head_box[2], 4), core::py_round(head_box[3], 4)})},
+                                              {"confidence", core::py_round(head_conf, 2)}}));
+        }
+        if (!suggested.empty()) out["suggested_regions"] = std::move(suggested);
     }
     return out;
 }
@@ -217,6 +325,99 @@ std::string candidate_id(const std::string& request_id, const std::string& asset
     return "cd_" + worklist::sha256_hex(request_id + ":" + asset).substr(0, 10);
 }
 
+namespace {
+
+// Domain 4: Pixel-locked compositing / Poisson seamless cloning for inpaint requests so unmasked pixels remain 100%
+// bit-for-bit identical to source.png (preventing non-masked character/background drift from maskless edit models).
+std::optional<std::pair<render::Image, std::string>> lock_inpaint_pixels(const fs::path& project, const Json& request,
+                                                                         const Json& item, const render::Image& generated) {
+    if (!core::py_equals(py_get(request, "mode"), Json("inpaint"))) return std::nullopt;
+    if (item.is_object() && item.contains("lock_unmasked") && !py_truthy(item["lock_unmasked"])) return std::nullopt;
+    const std::string req_id = py_str(util::item(request, "id"));
+    const fs::path req_dir = project / "studio" / "requests" / core::path_from_utf8(req_id);
+    std::error_code ec;
+    if (!fs::is_regular_file(req_dir / "source.png", ec) || !fs::is_regular_file(req_dir / "mask.png", ec)) {
+        return std::nullopt;
+    }
+    const render::Image src_orig = open_picture(storage::read_file(req_dir / "source.png"));
+    const render::Image mask_raw = open_picture(storage::read_file(req_dir / "mask.png")).convert("L");
+    const int w = src_orig.width();
+    const int h = src_orig.height();
+    if (w <= 2 || h <= 2) return std::nullopt;
+    const render::Image mask_img = mask_raw.size() == src_orig.size() ? mask_raw : mask_raw.resize(src_orig.size());
+    const render::Image gen_resized =
+        generated.size() == src_orig.size() ? generated : generated.resize(src_orig.size(), render::Resample::Lanczos);
+    const std::string blend =
+        item.is_object() && core::truthy_at(item, "blend") ? py_str(item["blend"]) : std::string("feather");
+    const std::size_t sw = static_cast<std::size_t>(w);
+    const std::size_t sh = static_cast<std::size_t>(h);
+    const std::vector<float> mask_f = render::selection_ext::from_l(mask_img);
+    bool any_masked = false;
+    for (float v : mask_f) {
+        if (v > 0.05f) {
+            any_masked = true;
+            break;
+        }
+    }
+    if (!any_masked) return std::nullopt;
+
+    const bool has_alpha = src_orig.mode() == "RGBA" || src_orig.mode() == "LA";
+    const render::Image src_rgb = src_orig.convert("RGB");
+    const render::Image gen_rgb = gen_resized.convert("RGB");
+    const std::string src_bytes = src_rgb.tobytes();
+    const std::string gen_bytes = gen_rgb.tobytes();
+    std::string out_bytes = src_bytes;  // Start with exact source bytes so outside support is bit-for-bit preserved!
+
+    if (blend == "poisson") {
+        const std::vector<float> dilated = render::matting::morph(mask_f, sw, sh, 4, true);
+        std::vector<bool> hole(sw * sh, false);
+        for (std::size_t y = 1; y + 1 < sh; ++y) {
+            for (std::size_t x = 1; x + 1 < sw; ++x) {
+                hole[y * sw + x] = dilated[y * sw + x] > 0.5f;
+            }
+        }
+        std::vector<float> src_f(sw * sh * 3), gen_f(sw * sh * 3);
+        for (std::size_t k = 0; k < sw * sh * 3; ++k) {
+            src_f[k] = static_cast<float>(static_cast<unsigned char>(src_bytes[k])) / 255.0f;
+            gen_f[k] = static_cast<float>(static_cast<unsigned char>(gen_bytes[k])) / 255.0f;
+        }
+        const std::vector<float> cloned = render::poisson::seamless_clone(sw, sh, 3, gen_f, src_f, hole);
+        for (std::size_t idx = 0; idx < sw * sh; ++idx) {
+            if (!hole[idx]) continue;  // Strictly untouched outside hole
+            for (std::size_t c = 0; c < 3; ++c) {
+                const int val = static_cast<int>(std::clamp(std::lround(cloned[idx * 3 + c] * 255.0f), 0L, 255L));
+                out_bytes[idx * 3 + c] = static_cast<char>(static_cast<unsigned char>(val));
+            }
+        }
+    } else {
+        // Strict support-bounded feather: 100% new inside mask, smooth transition across 6 px halo, 0% outside 8 px dilation.
+        const std::vector<float> support = render::matting::morph(mask_f, sw, sh, 8, true);
+        const std::vector<float> grown = render::matting::morph(mask_f, sw, sh, 2, true);
+        const std::vector<float> blurred = render::matting::gaussian_blur(grown, sw, sh, 3.0f);
+        for (std::size_t idx = 0; idx < sw * sh; ++idx) {
+            if (support[idx] <= 0.0f) continue;  // Strictly untouched outside 8-px support!
+            const float a = mask_f[idx] >= 0.98f ? 1.0f : std::clamp(blurred[idx], 0.0f, 1.0f);
+            if (a <= 0.0f) continue;
+            for (std::size_t c = 0; c < 3; ++c) {
+                const float sv = static_cast<float>(static_cast<unsigned char>(src_bytes[idx * 3 + c]));
+                const float gv = static_cast<float>(static_cast<unsigned char>(gen_bytes[idx * 3 + c]));
+                const int val = static_cast<int>(std::clamp(std::lround(sv * (1.0f - a) + gv * a), 0L, 255L));
+                out_bytes[idx * 3 + c] = static_cast<char>(static_cast<unsigned char>(val));
+            }
+        }
+    }
+
+    render::Image merged = render::Image::frombytes("RGB", src_orig.size(), out_bytes);
+    if (has_alpha) {
+        render::Image rgba = merged.convert("RGBA");
+        rgba.putalpha(src_orig.convert("RGBA").getchannel(3));
+        merged = std::move(rgba);
+    }
+    return std::make_pair(std::move(merged), blend);
+}
+
+}  // namespace
+
 std::pair<Json, std::optional<render::Image>> prepare(const fs::path& project, const Json& request, const Json& images) {
     if (!images.is_array() || images.empty()) throw ImportError("images は 1 枚以上の配列", "/images");
     if (images.size() > kMaxImages) throw ImportError("1 回に取り込めるのは " + std::to_string(kMaxImages) + " 枚まで", "/images");
@@ -227,8 +428,19 @@ std::pair<Json, std::optional<render::Image>> prepare(const fs::path& project, c
         const Json& item = images[i];
         const Json origin = check_origin(item.is_object() ? py_get(item, "origin") : Json(), i);
         auto [blob, size, image] = normalize(read_source(project, item, i), i);
+        std::optional<std::string> locked_blend;
+        if (auto locked = lock_inpaint_pixels(project, request, item, image)) {
+            image = std::move(locked->first);
+            locked_blend = std::move(locked->second);
+            size = {image.width(), image.height()};
+            blob = formats::png_bytes(image);
+        }
         const std::string ref = store.put_bytes(blob, ".png");
         Json measured = metrics(image, request);
+        if (locked_blend) {
+            measured["pixel_locked"] = true;
+            measured["blend"] = *locked_blend;
+        }
         measured["rank"] = rank_key(measured);
         Json entry = Json::object({{"id", candidate_id(py_str(util::item(request, "id")), ref)},
                                    {"asset", ref},

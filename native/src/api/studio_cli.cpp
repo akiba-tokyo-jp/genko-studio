@@ -121,7 +121,9 @@ std::vector<Command> commands() {
         return c;
     };
     std::vector<Command> out;
-    out.push_back({"init", {pos("project"), opt("--title", "無題"), opt("--pages", 8, Type::Int), opt("--spec", "commercial-b4", Type::Str, {"commercial-b4", "a4-mono", "webtoon"})}});
+    out.push_back({"init", {pos("project"), opt("--title", "無題"), opt("--pages", 8, Type::Int),
+                            opt("--spec", "commercial-b4", Type::Str, {"commercial-b4", "a4-mono", "webtoon"}),
+                            opt("--autonomy", Json(), Type::Str, {"gated", "review_at_end"})}});
     out.push_back(project_cmd("status"));
     out.push_back(project_cmd("next", {opt("--limit", 5, Type::Int)}));
     out.push_back(project_cmd("inspect", {pos("target"), opt("--page", Json(), Type::Int), opt("--frame")}));
@@ -366,11 +368,14 @@ Json pages_of(const std::string& text) {
     return out;
 }
 
-// _load(source): the JSON of a file (or stdin for "-").
+// _load(source): the JSON of an inline JSON literal ("{...}" / "[...]"), a file, or stdin for "-".
 Json load(const std::string& source) {
     std::string raw;
+    const std::string trimmed = core::py_strip(source);
     if (source == "-") {
         raw.assign(std::istreambuf_iterator<char>(std::cin), std::istreambuf_iterator<char>());
+    } else if (!trimmed.empty() && (trimmed.front() == '{' || trimmed.front() == '[')) {
+        raw = source;
     } else {
         raw = storage::read_file(core::path_from_utf8(source));
     }
@@ -403,7 +408,11 @@ int tools_command(const Json& ns, bool ascii) {
     const fs::path config = core::poses::config_dir();
     const std::string action = ns["action"].get<std::string>();
     if (action == "list") {
-        return print_reply(Json::object({{"ok", true}, {"path", core::path_to_utf8(config / "tools.json")}, {"tools", studio::load_tools(config)}}), ascii);
+        return print_reply(Json::object({{"ok", true},
+                                         {"path", core::path_to_utf8(config / "tools.json")},
+                                         {"tools", studio::load_tools(config)},
+                                         {"builtin", studio::builtin_tools()}}),
+                           ascii);
     }
     if (action == "example") return print_reply(Json::object({{"ok", true}, {"example", example_tools()}}), ascii);
     if (!core::py_truthy(ns["tool_id"])) return print_reply(failed("tool_id が要る", "missing_argument"), ascii);
@@ -647,7 +656,9 @@ int run(const std::string& cmd, const Json& ns, bool ascii) {
     ToolResult result;
     const auto call = [&](const char* tool, Json kwargs) { return service.call(tool, Json::array(), kwargs); };
     if (cmd == "init") {
-        result = call("create_project", Json::object({{"name", name}, {"title", ns["title"]}, {"pages", ns["pages"]}, {"spec_preset", ns["spec"]}}));
+        Json init_args = Json::object({{"name", name}, {"title", ns["title"]}, {"pages", ns["pages"]}, {"spec_preset", ns["spec"]}});
+        if (core::py_truthy(ns["autonomy"])) init_args["autonomy"] = ns["autonomy"];
+        result = call("create_project", std::move(init_args));
     } else if (cmd == "status") {
         result = call("status", Json::object({{"project", name}}));
     } else if (cmd == "next") {

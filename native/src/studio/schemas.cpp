@@ -63,8 +63,11 @@ Json balloons() {
 }
 Json beat_kinds() { return enumeration({"action", "dialogue", "monologue", "narration", "sfx"}); }
 
-// LOOK: the look of one kind of text
-Json look() { return obj({{"font", nullable(kStr)}, {"scale", nullable(kNum)}, {"weight", nullable(enumeration({"normal", "bold", "heavy"}))}}); }
+// LOOK: the look of one kind of text (plus optional organic G-pen balloon outline controls)
+Json look() {
+    return more(obj({{"font", nullable(kStr)}, {"scale", nullable(kNum)}, {"weight", nullable(enumeration({"normal", "bold", "heavy"}))}}),
+                {{"pen_swell", nullable(kNum)}, {"pen_taper", nullable(kNum)}, {"pen_strokes", nullable(kInt)}, {"pen_angle", nullable(kNum)}});
+}
 
 Json bible_v1() {
     const Json character = obj({
@@ -92,7 +95,8 @@ Json bible_v1() {
                      {"themes", arr(kStr)},
                      {"characters", arr(character)},
                      {"locations", arr(obj({{"id", kStr}, {"name", kStr}, {"desc", kStr}, {"times", arr(kStr)}}))},
-                     {"style", obj({{"notes", arr(kStr)}})},
+                     {"style", more(obj({{"notes", arr(kStr)}}),
+                                    {{"allow_border_overlap", nullable(kBool)}, {"finish", nullable(Json::object({{"type", "object"}}))}})},
                      {"constraints", arr(kStr)}}),
                 {{"author", nullable(kStr)},
                  {"lettering", nullable(obj(lettering))},
@@ -132,14 +136,21 @@ Json name_plan_v1() {
                                  {"emphasis", kNum},
                                  {"cross", kBool},
                                  {"beat_ids", arr(kStr)},
-                                 {"lines", arr(obj({{"beat_id", kStr}, {"balloon", balloons()}, {"breaks", arr(kStr)}}))}}),
+                                 {"lines", arr(more(obj({{"beat_id", kStr}, {"balloon", balloons()}, {"breaks", arr(kStr)}}),
+                                                    {{"rotate_deg", nullable(kNum)},
+                                                     {"arc", nullable(kNum)},
+                                                     {"scale", nullable(kNum)},
+                                                     {"outline_mm", nullable(kNum)}}))}}),
                             {{"props", nullable(arr(kStr))},
                              {"bleed", nullable(kBool)},
                              {"slant", nullable(kNum)},
                              {"sfx_at", nullable(arr(kNum))},
                              // komawari@1 (K1): 枠なし (border_mm 0) and はみ出し (overflow: the art runs past the border)
                              {"border_mm", nullable(kNum)},
-                             {"overflow", nullable(kBool)}});
+                             {"overflow", nullable(kBool)},
+                             {"overflow_pad_mm", nullable(kNum)},
+                             {"breakout_edges", nullable(arr(enumeration({"top", "bottom", "left", "right"})))},
+                             {"allow_border_overlap", nullable(kBool)}});
     // komawari@1 (K1): each tier, column and row may set the border after it — its gap (gap_mm) and its slant (tilt_mm)
     const Props border = {{"gap_mm", nullable(kNum)}, {"tilt_mm", nullable(kNum)}};
     const Json row = more(obj({{"slot", kStr}, {"h", kNum}}), border);
@@ -153,11 +164,18 @@ Json name_plan_v1() {
                      {"tiers", tiers},
                      {"panels", arr(panel)}}),
                 {{"spread", nullable(kBool)}, {"title", nullable(kBool)}, {"tier_gap_mm", nullable(kNum)}, {"col_gap_mm", nullable(kNum)},
-                 {"insets", insets}});
+                 {"insets", insets}, {"allow_border_overlap", nullable(kBool)}});
 }
 
 const std::vector<std::string>& name_plan_extensions() {
-    static const std::vector<std::string> keys = {"gap_mm", "tilt_mm", "border_mm", "overflow", "insets"};
+    static const std::vector<std::string> keys = {"gap_mm",       "tilt_mm",       "border_mm",        "overflow",
+                                                  "insets",       "overflow_pad_mm", "breakout_edges", "allow_border_overlap",
+                                                  "rotate_deg",   "arc",           "scale",            "outline_mm"};
+    return keys;
+}
+
+const std::vector<std::string>& bible_extensions() {
+    static const std::vector<std::string> keys = {"pen_swell", "pen_taper", "pen_strokes", "pen_angle", "allow_border_overlap", "finish"};
     return keys;
 }
 
@@ -314,6 +332,7 @@ const Json& schema(std::string_view name) {
 }
 
 Json unfill_extensions(const Json& filled, const Json& given) { return without_unset(filled, given, name_plan_extensions()); }
+Json unfill_bible_extensions(const Json& filled, const Json& given) { return without_unset(filled, given, bible_extensions()); }
 
 Json fill_nulls(const Json& data, const Json& schema) {
     const Json* type = core::get(schema, "type");

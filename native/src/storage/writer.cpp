@@ -188,6 +188,7 @@ Json layer_json(const core::Layer& layer, AssetStore& store, const std::string& 
     if (layer.locked) out["locked"] = true;
     if (!layer.panel_clip) out["panel_clip"] = false;
     if (layer.panel_each) out["panel_each"] = true;
+    if (layer.above_frames) out["above_frames"] = true;
     if (truthy(layer.tone)) out["tone"] = *layer.tone;
     if (layer.mask) {
         Json mask = Json::object();

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 
+#include "core/ops_util.hpp"
 #include "core/pyconv.hpp"
 #include "core/pyops.hpp"
 #include "core/paths.hpp"
@@ -173,6 +174,7 @@ Json finish_items(const core::Document& doc, const core::Page& page, const std::
 Json art_items(const core::Document& doc, const core::Page& page, const std::vector<std::pair<Json, Json>>& requested,
                const std::vector<Json>& requested_sheets, const std::optional<std::filesystem::path>& project) {
     if (page.art_ok) return finish_items(doc, page, project);
+    const bool auto_end = core::review_at_end(doc);
     std::vector<std::pair<Json, Json>> chars;  // id → character (a later one replacing)
     for (const Json& c : core::iterate(doc.bible.characters)) {
         const Json id = core::py_get(c, "id");
@@ -225,6 +227,7 @@ Json art_items(const core::Document& doc, const core::Page& page, const std::vec
             if (at != chars.end() && !core::py_truthy(core::py_get(at->second, "locked"))) unlocked.push_back(cid);
         }
         if (!unlocked.empty()) {
+            bool need_sheet_now = false;
             for (const Json& cid : unlocked) {
                 const bool asked = std::any_of(requested_sheets.begin(), requested_sheets.end(), [&cid](const Json& s) { return core::py_equals(s, cid); });
                 bool offered = false;
@@ -232,10 +235,12 @@ Json art_items(const core::Document& doc, const core::Page& page, const std::vec
                 for (const Json& cand : core::iterate(core::py_get(bucket, core::py_str(cid), Json::array()))) {
                     offered = offered || !core::is_one_of(core::py_get(cand, "status"), {"rejected", "withdrawn"});
                 }
-                if (asked) {
+                if (auto_end && offered) continue;
+                need_sheet_now = true;
+                if (asked && !auto_end) {
                     out.push_back(item("await_human", "キャラクター設定画の承認待ち", tools({"request_approval"}), std::nullopt, Json::array({"requested"}),
                                        Json::object({{"gate", "sheet"}, {"character_id", cid}})));
-                } else if (offered) {
+                } else if (offered && !auto_end) {
                     out.push_back(item("await_human", "設定画の候補がある。人間に選んで承認してもらう", tools({"candidates", "request_approval"}), std::nullopt,
                                        Json::array({"await_human:sheet"}), Json::object({{"gate", "sheet"}, {"character_id", cid}})));
                 } else {
@@ -247,11 +252,13 @@ Json art_items(const core::Document& doc, const core::Page& page, const std::vec
                     }
                     Json extra = Json::object({{"character_id", cid}});
                     if (!notes.empty()) extra["comments"] = notes;
-                    out.push_back(item("make_sheet", "作画の前にキャラクター設定画を作り、承認してもらう",
+                    out.push_back(item("make_sheet",
+                                       auto_end ? "作画の前にキャラクター設定画を作り、候補を取り込む（face_box01 を付けると顔の参照として全コマに付く）"
+                                                : "作画の前にキャラクター設定画を作り、承認してもらう",
                                        tools({"generation_request", "import_images", "candidates", "request_approval"}), std::nullopt, Json::array(), extra));
                 }
             }
-            continue;
+            if (need_sheet_now) continue;
         }
         const Json attempts = core::py_or(core::py_get(panel, "attempts"), Json::object());
         const bool over = !core::py_less(core::py_get(attempts, "images", Json(0)), limits["images_per_panel"]) ||
@@ -286,9 +293,16 @@ Json art_items(const core::Document& doc, const core::Page& page, const std::vec
         }
     }
     if (waiting == 0) {
-        const char* blocker = contains_pair(requested, "art", page.index.json()) ? "requested" : "await_human:art";
-        out.push_back(item("await_human", "人間の作画承認待ち", tools({"render", "request_approval"}), page.index.json(), Json::array({blocker}),
-                           Json::object({{"gate", "art"}})));
+        if (auto_end) {
+            if (page.stage != "finish") {
+                out.push_back(item("finish_page", "全コマの作画と領域報告が済んだ。仕上げ（台詞の顔よけ、効果、finish へ）",
+                                   tools({"finish_page", "render"}), page.index.json()));
+            }
+        } else {
+            const char* blocker = contains_pair(requested, "art", page.index.json()) ? "requested" : "await_human:art";
+            out.push_back(item("await_human", "人間の作画承認待ち", tools({"render", "request_approval"}), page.index.json(), Json::array({blocker}),
+                               Json::object({{"gate", "art"}})));
+        }
     }
     return out;
 }
@@ -353,8 +367,24 @@ Json atari_items(const core::Document& doc, const core::Page& page, const std::v
 
 Json export_items(const core::Document& doc, const std::vector<std::pair<Json, Json>>& requested) {
     if (doc.pages.empty()) return Json::array();
+    const bool auto_end = core::review_at_end(doc);
+    bool unapproved = false;
     for (const auto& page : doc.pages) {
-        if (!(page->art_ok && page->stage == "finish")) return Json::array();
+        if (page->stage != "finish") return Json::array();
+        if (!page->art_ok || !page->name_ok) {
+            if (!auto_end) return Json::array();
+            unapproved = true;
+        }
+    }
+    if (auto_end && unapproved) {
+        bool asked = std::any_of(requested.begin(), requested.end(), [](const auto& entry) { return entry.first == Json("export"); });
+        for (const Json& t : core::iterate(doc.tickets)) {
+            asked = asked || (core::py_get(t, "gate") == Json("export") && core::py_get(t, "status") == Json("open") && core::py_get(t, "kind") == Json("gate"));
+        }
+        return Json::array({item("await_human",
+                                 "全ページの原稿（ネーム・作画・仕上げ）が揃った。review_page と export_proof を出し、人間に一括確認と承認・書き出しを頼む",
+                                 tools({"review_page", "preflight", "export_proof", "request_approval"}), std::nullopt,
+                                 Json::array({asked ? "requested" : "await_human:export"}), Json::object({{"gate", "export"}}))});
     }
     bool done = false;
     for (const Json& record : core::iterate(core::py_get(doc.studio, "approvals", Json::array()))) {
@@ -448,10 +478,16 @@ Json next_actions(const core::Document& doc, const std::optional<std::filesystem
                                Json::object({{"input_hash", core::py_get(*draft, "input_hash", Json(""))}})));
             continue;
         }
+        if (core::review_at_end(doc)) {
+            for (const Json& entry : art_items(doc, page, requested, requested_sheets, project)) out.push_back(entry);
+            continue;
+        }
         const char* blocker = contains_pair(requested, "name", n) ? "requested" : "await_human:name";
         out.push_back(item("await_human", "人間のネーム承認待ち", tools({"request_approval"}), n, Json::array({blocker}), Json::object({{"gate", "name"}})));
     }
-    for (const Json& entry : export_items(doc, requested)) out.push_back(entry);
+    if (!core::review_at_end(doc) || out.empty()) {
+        for (const Json& entry : export_items(doc, requested)) out.push_back(entry);
+    }
     // _dedupe
     Json items = Json::array();
     std::vector<std::string> seen;
@@ -462,11 +498,13 @@ Json next_actions(const core::Document& doc, const std::optional<std::filesystem
         items.push_back(entry);
     }
     // _block_by_pilot: until the pilot page's art is approved (and the style fixed), other pages wait for their art
-    if (const core::Page* pilot = pilot_page(doc); pilot != nullptr && !pilot->art_ok) {
-        for (Json& entry : items) {
-            if (core::is_one_of(entry["kind"], {"gen_panel", "import_pending", "review_candidates", "fix_panel", "report_regions"}) &&
-                !core::py_equals(core::py_get(entry["target"], "page"), pilot->index.json())) {
-                entry["blocked_by"].push_back("pilot:" + pilot->index.repr());
+    if (!core::review_at_end(doc)) {
+        if (const core::Page* pilot = pilot_page(doc); pilot != nullptr && !pilot->art_ok) {
+            for (Json& entry : items) {
+                if (core::is_one_of(entry["kind"], {"gen_panel", "import_pending", "review_candidates", "fix_panel", "report_regions"}) &&
+                    !core::py_equals(core::py_get(entry["target"], "page"), pilot->index.json())) {
+                    entry["blocked_by"].push_back("pilot:" + pilot->index.repr());
+                }
             }
         }
     }

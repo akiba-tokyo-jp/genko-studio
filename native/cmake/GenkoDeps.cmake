@@ -2,7 +2,18 @@
 # Qt: the official 6.11.2 binaries (aqtinstall), LGPL modules only — never Qt HTTP Server or other GPL-only modules.
 # Every library and its licence is listed in docs/cpp-migration/THIRD_PARTY.md (SBOM source).
 
-find_package(Qt6 6.11 REQUIRED COMPONENTS Core Gui Widgets OpenGL OpenGLWidgets Network Concurrent Svg PrintSupport Test)
+if(GENKO_BUILD_APP)
+  set(_genko_qt_components Core Gui Widgets OpenGL OpenGLWidgets Network Concurrent Svg PrintSupport)
+else()
+  set(_genko_qt_components Core Network)
+  if(GENKO_BUILD_TESTS)
+    list(APPEND _genko_qt_components Gui)
+  endif()
+endif()
+if(GENKO_BUILD_TESTS)
+  list(APPEND _genko_qt_components Test)
+endif()
+find_package(Qt6 6.10 REQUIRED COMPONENTS ${_genko_qt_components})
 qt_standard_project_setup()
 
 find_package(nlohmann_json 3.11 REQUIRED)

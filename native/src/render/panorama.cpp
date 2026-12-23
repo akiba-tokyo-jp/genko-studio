@@ -715,8 +715,12 @@ Photometric photometric(const std::vector<RoiImage>& imgs, const std::vector<Pla
                 for (std::size_t q = p + 1; q < cover.size(); ++q) {
                     const auto [a, ka] = cover[p];
                     const auto [b, kb] = cover[q];
-                    std::vector<float> ca(imgs[a].px.begin() + static_cast<std::ptrdiff_t>(ka * ch), imgs[a].px.begin() + static_cast<std::ptrdiff_t>((ka + 1) * ch));
-                    std::vector<float> cb(imgs[b].px.begin() + static_cast<std::ptrdiff_t>(kb * ch), imgs[b].px.begin() + static_cast<std::ptrdiff_t>((kb + 1) * ch));
+                    if (ch == 0) continue;
+                    std::vector<float> ca(ch), cb(ch);
+                    for (std::size_t c = 0; c < ch; ++c) {
+                        ca[c] = imgs[a].px[ka * ch + c];
+                        cb[c] = imgs[b].px[kb * ch + c];
+                    }
                     bool usable = true;
                     for (const float v : ca) usable = usable && v >= 0.02f && v <= 0.98f;
                     for (const float v : cb) usable = usable && v >= 0.02f && v <= 0.98f;

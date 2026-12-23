@@ -58,6 +58,7 @@ struct Options {
     Json instruction;
     Json regions;
     Json focus_character;
+    Json megapixels;
 };
 
 // genreq.build(episode, project, …): the request and its files. RequestError for what cannot be asked.
