@@ -468,6 +468,8 @@ genko_test(test_layout_ideas SOURCES unit/test_layout_ideas.cpp DEPS genko_test_
 genko_test(test_figure_guide SOURCES unit/test_figure_guide.cpp DEPS genko_test_support genko_service LABELS unit TIMEOUT 900)
 genko_test(test_ledger_service_b SOURCES unit/test_ledger_service_b.cpp DEPS genko_test_support genko_service genko_api LABELS unit TIMEOUT 2400)
 set_tests_properties(test_ledger_service_b PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QTEST_FUNCTION_TIMEOUT=2300000")
+genko_test(test_remediation_domains SOURCES unit/test_remediation_domains.cpp DEPS genko_test_support genko_service genko_api genko_formats genko_render_ops LABELS unit TIMEOUT 900)
+set_tests_properties(test_remediation_domains PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 # import_psd (M4②b) and the PSD reader on the PSD and PSB files of psd_cases.json: hostile files refused without the
 # memory they would take, the reader's budgets, a PSD opened as one picture as Pillow opens it (every file, a few cut
 # after every byte, all of them changed at a few bytes).

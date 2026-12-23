@@ -248,8 +248,12 @@ Result generate(const core::Document& doc, const fs::path& dir, const WriteGuard
             for (core::image_assets::Spec& spec : core::image_assets::parse_name(layer.title, dpi)) jobs.push_back(Job{at, &layer, std::move(spec)});
         }
     }
-    const std::vector<core::image_assets::Default> variants =
-        defaults && !defaults->empty() ? *defaults : std::vector<core::image_assets::Default>{core::image_assets::Default{}};
+    std::vector<core::image_assets::Default> variants;
+    if (defaults && !defaults->empty()) {
+        variants = *defaults;
+    } else {
+        variants.push_back(core::image_assets::Default{});
+    }
     std::set<std::string> taken;
     const auto said = [&](const std::vector<std::string>& notes) {
         for (const std::string& note : notes) {

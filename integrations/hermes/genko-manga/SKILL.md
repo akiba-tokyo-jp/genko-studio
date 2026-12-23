@@ -13,7 +13,7 @@ Genko は文章も絵も作らない。企画書・脚本・ネーム計画、�
 
 ## 最初に
 
-1. `mcp__genko__projects` でプロジェクトを確かめる。無ければ `mcp__genko__create_project`（例: name `summer.genko`、pages 8）。
+1. `mcp__genko__projects` でプロジェクトを確かめる。無ければ `mcp__genko__create_project`（例: name `summer.genko`、pages 8。一気通貫で仕上げて最後にまとめて人の確認を受けるなら `autonomy: "review_at_end"`）。
 2. `mcp__genko__inspect` を `target: "rules"` で呼び、ネームの規則を読む。入力の形（`target: "schemas"`）は、書いたものがエラーで返ってきたときだけ読めばよい。
 
 ## 会話の名前（session）
@@ -130,7 +130,7 @@ Genko は文章も絵も作らない。企画書・脚本・ネーム計画、�
     {"op": "delete_prim", "page": 1, "id": "hina"},
     {"op": "delete_prim", "page": 1, "id": "sora"}]}
   ```
-- `review_name`: `submit_name` の返事に付いた画像で、読み順の迷い・窮屈なコマ・弱いめくり・大きさの差の無い割りを確かめる（見返すときだけ `mcp__genko__render`）。直すなら `submit_name` を `replace: true` で送り直す。よければ `mcp__genko__record_review`（`input_hash` は作業項目の値）。
+- `review_name`: `submit_name` の返事に付いた画像で、読み順の迷い・窮屈なコマ・弱いめくり・大きさの差の無い割りを確かめる（見返すときだけ `mcp__genko__render`）。`submit_name` に `auto_rough: true` を渡すと計画の人物から 3D の人形を置いてネームのレイヤーへ鉛筆のラフ線を自動で引く（手動なら `add_figure` の `panel_place` でもコマ内座標で置ける）。直すなら `submit_name` を `replace: true` で送り直す。よければ `mcp__genko__record_review`（`input_hash` は作業項目の値）。
 - 承認の依頼はまとめて出す: ネームと作画は `pages` に複数のページ、設定画は `character_ids` に複数の人物を入れて 1 回で。
 - `revise_page`: 人間の指示（`comments`）に従って `submit_name` を `replace: true` で送り直す。
 
@@ -191,10 +191,11 @@ Genko は文章も絵も作らない。企画書・脚本・ネーム計画、�
 - 顔だけ直す: `generation_request`（`mode: "inpaint"`、`parent`、`regions: ["face:<人物 id>"]`）。マスクの白い所だけを描き直させる。
 - 全体を少し直す: `mode: "edit"` と `parent`、`instruction` に直す点。`source.png` を元画像として画像ツールに渡す。
 - `import_pending`: 依頼済みで画像がまだのコマ。`inbox` に画像を置いて `import_images`。
-- 標準の流れ: `mcp__genko__take_panel_art`（`request_id`、`image: {file, origin}`、人物のいるコマは `regions`）で、
-  取り込み → 採用 → 解像度が足りなければ拡大して採用し直し → 顔と人物の位置の報告、を 1 回で行う。止まったら `stopped_at` に
-  どの段かが入る。人の承認は別。
-  画像ツールが白い余白を残したら `crop01`（`[x, y, 幅, 高さ]`、絵の中の 0..1）で取り込む前に切り抜く（`regions` の `box01` は切り抜いた後の絵の中）。
+- 標準の流れ: `mcp__genko__take_panel_art`（`request_id`、`image: {file, origin}`、人物のいるコマは `regions` または `"auto"`）で、
+  取り込み → 採用 → 解像度が足りなければ拡大して採用し直し（`method: "genko_manga"` で白い縁取りの出ない線画拡大） → 顔と人物の位置の報告、を 1 回で行う。止まったら `stopped_at` に
+  どの段かが入る。人の承認は別。1 ページ分をまとめて進める場合は **2 段階バッチ**（① まず最大の見せゴマ 1 コマだけ先に生成・採用してページの絵柄と隣接文脈を確定させ、② 続けて `mcp__genko__page_requests(only_pending: true)` で残り全コマの依頼パックを作ると、`guides/page_context.png` と `refs/previous_panel.png` が全後続コマに自動で入る。生成後は `mcp__genko__take_page_art` の `finish: true` で一括取り込み・仕上げ）が最も統一感が高い。
+  画像ツール（`tool: "google:nano-banana"` などの内蔵プリセットも使える）が白い余白や縦横比の差を残したら `crop01`（`[x, y, 幅, 高さ]` または `"auto"`）で取り込む前に切り抜く（プロンプトにもトリミング安全領域の余白指示が自動で入る。`regions` の `box01` は切り抜いた後の絵の中。座標を目盛りで見るときは `render` の `kind: "grid01"`）。
+  はみ出し（`overflow: true`、`overflow_pad_mm`、飛び出す辺を絞るなら `breakout_edges: ["top"]` など）のコマを枠線の手前にブチ抜くときは、`mcp__genko__derive`（`kind: "cutout"`）で前景を切り抜いた候補を作り（指定外の辺はコマ枠線で綺麗に切れ、枠外の孤立ノイズは自動で除かれる）、`adopt`（`above_frames: true`、`clip_to: "none"`）で置く。
   拡大しても本の解像度に届かないときは警告 `dpi_short` が出る。大きい画像で作り直すか、そのまま進めるかを決める。
 - `review_candidates`（2 枚以上を比べるとき）: `mcp__genko__candidates`（metrics の `rank` が小さいほど目安が良い）と `mcp__genko__render`（`kind: "compare"`、`candidate_id`）で比べる。
   赤い線がネームの構図。構図がネームに合うか、人物が設定画に似ているか、手足の破綻、画内の文字、台詞の場所が空いているかを見て、
@@ -243,8 +244,8 @@ Genko は文章も絵も作らない。企画書・脚本・ネーム計画、�
   `tail_hidden` は尾がフキダシの中に埋もれている所（`move_line` で大きさを変えると尾は外へ出し直される）。
 - 取り込んだ絵のレイヤーにも `set_layer_mask`・`paint_mask` で範囲を付けられる。
 - 線をくっきりさせたいコマは `mcp__genko__derive`（`kind: "lineart"`）で採用中の絵から線を抜き出し、`adopt`（`to: "ink"`）で絵の上に置く。
-  モノクロの原稿では、グレーの絵は印刷のときに Genko が網点に変える。画像はグレースケールで、トーンを描き込みすぎずに作る。
-- 効果音はネーム計画の台詞で `balloon: "sfx"` にする（Genko が大きな縁取り文字で描く。画像に描かせない）。
+  モノクロの原稿では、グレーの絵は印刷のときに Genko が網点に変える（`set_finish` の `preset: "manga_rich"` や `mode: "continuous"` / `"grayscale"`、`descreen: "guided"`、`hysteresis: true`、`mask_mode: "grabcut"` で豊かな階調と細線の保持を選べる）。画像はグレースケールで、トーンを描き込みすぎずに作る。
+- 効果音はネーム計画の台詞で `balloon: "sfx"` にする（Genko が大きな縁取り文字で描く。画像に描かせない。ネーム計画の `lines[]` に `rotate_deg`・`arc`・`scale`・`outline_mm` を添えると、傾き・弧の反り・大きさ・白フチ抜きまで一度に組める）。
 - 台詞の見た目は `apply_ops` の `edit_line` で直せる: `balloon`（speech・capsule・rounded・box・polygon・cloud・thought・shout・electric・flash・whisper・narration・dotted_box・tone_box・fancy_box・sfx・none）、`style`（`font`: antique・gothic・mincho・maru・hand・sfx・sfx_pop と、`inspect` の fonts にあるほかの書体、`size_mm`、`outline_mm` など）、`tails`（`[{to, via}]`、曲がったしっぽ・複数）。人間が直した見た目は変えない。
 
 ## フキダシの形を選ぶ

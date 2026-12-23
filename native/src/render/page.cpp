@@ -2767,6 +2767,7 @@ RenderResult render(const Page& page_in, int dpi, const RenderOptions& options, 
             }
             if (layer.kind == LayerKind::Folder) continue;
             if (!layer.visible) continue;
+            if (!options.shape_only && layer.above_frames) continue;
             if (print && !layer.exportable) continue;
             if (guide_role(layer.role) && print) continue;
             const KeptChannels kept(layer, ic);  // (blend-channels@1, PC5 I-a)
@@ -2787,6 +2788,17 @@ RenderResult render(const Page& page_in, int dpi, const RenderOptions& options, 
         }
         if (core::py_truthy(page.effects)) canvas.draw_8bit([&](Image& picture) { picture = draw_effects(ctx, picture, area); }, mark);
         canvas.draw_8bit([&](Image& picture) { draw_frames(picture, area, page, ctx.size, dpi); }, mark);
+        for (const Layer& layer : page.layers) {
+            if (!layer.above_frames || layer.kind == LayerKind::Folder || !layer.visible) continue;
+            if (print && !layer.exportable) continue;
+            if (guide_role(layer.role) && print) continue;
+            const KeptChannels kept(layer, &canvas);
+            if (shape_correction(layer)) {
+                ink_shape_correction(canvas, ctx, layer, area);
+            } else {
+                ink_layer(canvas, ctx, layer, area, panel);
+            }
+        }
         if (!lines.empty()) {
             canvas.draw_8bit([&](Image& picture) { draw_story(picture, area, ctx, lines, drawn_below, panels, font_path, unported); }, mark);
         }
@@ -2864,6 +2876,7 @@ RenderResult render(const Page& page_in, int dpi, const RenderOptions& options, 
         }
         if (layer.kind == LayerKind::Folder) continue;
         if (!layer.visible) continue;
+        if (!options.contents && layer.above_frames) continue;
         if (print && !layer.exportable) continue;
         if (guide_role(layer.role) && print) continue;
         const KeptChannels kept(layer, rgba, cv);  // (blend-channels@1, PC5 I-a)
@@ -3031,6 +3044,24 @@ RenderResult render(const Page& page_in, int dpi, const RenderOptions& options, 
         if (!print && core::py_truthy(page.prims)) draw_prims(picture, area, ctx);  // 3D guides, never printed (M3-C)
         if (truthy_json(page.ruler) && name_or_proof) draw_ruler(picture, area, ctx);
         draw_frames(picture, area, page, ctx.size, dpi);
+        // buchinuki@1: layers marked above_frames render over panel borders and white gutters, while staying under balloons.
+        for (const Layer& layer : page.layers) {
+            if (!layer.above_frames || layer.kind == LayerKind::Folder || !layer.visible) continue;
+            if (print && !layer.exportable) continue;
+            if (guide_role(layer.role) && print) continue;
+            std::optional<Image> over_raster = layer_with_effects(ctx, layer, area, panel, ctx.rough);
+            if (!over_raster) continue;
+            if (truthy_json(layer.screen) && ((print && ctx.dots) || screen_dots(ctx))) {
+                over_raster = screened_layer(ctx, layer, *over_raster, area, panel);
+            }
+            Image over_pic = masked(ctx, layer, std::move(*over_raster), area);
+            if (layer.color && !layer.color->empty() && (!print || layer.color_prints)) {
+                over_pic = tinted(over_pic, *layer.color);
+            }
+            Image base_rgba = picture.mode() == "RGBA" ? picture : picture.convert("RGBA");
+            base_rgba = blend_over(base_rgba, over_pic, layer.blend.empty() ? "normal" : layer.blend, layer.opacity, nullptr);
+            picture = picture.mode() == "RGBA" ? std::move(base_rgba) : base_rgba.convert("RGB");
+        }
         // where a jacket or a band folds, and what each part is (in name and proof; covers.draw_folds)
         if (name_or_proof && get(page.extra, "cover") != nullptr && core::py_truthy(*get(page.extra, "cover"))) {
             const std::string binding(episode != nullptr ? core::to_string(episode->binding) : std::string_view("right"));

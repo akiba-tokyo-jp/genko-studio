@@ -105,6 +105,8 @@ std::filesystem::path write_request(const std::filesystem::path& project, const 
 
 // tools_registry.GENERIC: what an unknown tool is taken to be.
 core::Json generic_tool();
+// Built-in presets for major image generators (google:nano-banana, google:gemini-image, openai:gpt-image-1, bfl:flux-pro).
+core::Json builtin_tools();
 // tools_registry.load: {tool id: description} (empty when there is no file, or it is not a JSON object).
 core::Json load_tools(const std::filesystem::path& config);
 // tools_registry.get: (the id, its description over GENERIC), or (none, GENERIC) for an unknown or missing tool.

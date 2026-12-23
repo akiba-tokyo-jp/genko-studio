@@ -152,11 +152,30 @@ LayerRole stroke_role(const std::string& layer_name) {
 
 bool gated(const Document& doc) { return doc.strict_gates || py_truthy(doc.studio); }
 
+bool allow_draft_art(const Document& doc) {
+    if (!doc.studio.is_object()) return false;
+    const Json policy = py_get(doc.studio, "policy", Json::object());
+    return policy.is_object() && py_truthy(py_get(policy, "allow_draft_art", Json(false)));
+}
+
+bool review_at_end(const Document& doc) {
+    if (!doc.studio.is_object()) return false;
+    const Json policy = py_get(doc.studio, "policy", Json::object());
+    return policy.is_object() && py_equals(py_get(policy, "autonomy", Json()), Json("review_at_end"));
+}
+
+bool page_named_or_autonomy(const Document& doc, const Page& page) {
+    if (page.name_ok) return true;
+    if (!review_at_end(doc)) return false;
+    return page.plan && page.plan->is_object() && page.plan->contains("name");
+}
+
 bool kept_off_print(const Layer& layer) { return layer.role == LayerRole::Name || layer.role == LayerRole::Draft || !layer.exportable; }
 
 void refuse_unnamed_picture(const OpContext& c, const Page& page, const Layer& target, const Json& asset) {
     if (!kept_off_print(target)) return;  // (a printed layer: strict_gates' own rule)
-    if (c.actor.can_approve() || page.name_ok || !gated(c.doc)) return;
+    if (c.actor.can_approve() || page_named_or_autonomy(c.doc, page) || !gated(c.doc)) return;
+    if (target.role == LayerRole::Draft && allow_draft_art(c.doc)) return;
     if (target.role == LayerRole::Draft && asset.is_string() && c.doc.studio.is_object()) {
         const Json assets = py_get(c.doc.studio, "assets", Json::object());
         const Json meta = assets.is_object() ? py_get(assets, asset.get<std::string>(), Json::object()) : Json::object();

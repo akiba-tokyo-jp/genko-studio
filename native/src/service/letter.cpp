@@ -138,7 +138,7 @@ std::optional<std::pair<Box, bool>> joined_spot(const Box& prev, std::array<doub
     const double x = px - bw + lap;
     for (const double share : {0.3, 0.2, 0.4, 0.1, 0.5, 0.0, 0.6}) {
         const Box box{x, py + ph * share, bw, bh};
-        if (!centre_in(box, rect) || over(box, rect) > kOverMm * 1.5) continue;
+        if (!centre_in(box, rect) || over(box, rect) > room.max_over_mm * 1.5) continue;
         if (touches_any(box, placed, placed_count)) continue;
         Room fewer = room;  // (the first balloon is the last placed)
         const std::size_t taken = room.taken != nullptr ? std::min(room.taken_count, room.taken->size()) : 0;
@@ -314,6 +314,10 @@ Json look_style(const Json& look, const std::string& balloon) {
     if (core::truthy_at(look, "weight") && !(look["weight"].is_string() && look["weight"] == "normal")) style["weight"] = core::py_str(look["weight"]);
     const double scale = core::to_float(core::py_or(core::py_get(look, "scale"), Json(1.0)));
     if (balloon != "sfx" && std::abs(scale - 1.0) > 1e-3) style["size_mm"] = core::py_round(kEmMm * scale, 2);
+    for (const char* key : {"pen_swell", "pen_taper", "pen_strokes", "pen_angle"}) {
+        const Json val = core::py_get(look, key);
+        if (!val.is_null()) style[key] = val;
+    }
     return style;
 }
 
@@ -563,15 +567,18 @@ std::optional<std::pair<Box, bool>> find_spot(const Box& rect, std::array<double
                                               const std::optional<std::array<double, 2>>& near, const Room* room) {
     const auto [x0, y0, w, h] = rect;
     const auto [bw, bh] = size;
-    double left = x0 + kMarginMm;
-    double top = y0 + kMarginMm;
-    double right = x0 + w - kMarginMm;
-    double bottom = y0 + h - kMarginMm;
-    const double inner_right = right;
-    const double inner_top = top;
-    if (room != nullptr && !near) {
-        const double ox = core::py_min(kOverMm, bw * 0.3);
-        const double oy = core::py_min(kOverMm, bh * 0.3);
+    const double edge_pad = near ? 1.0 : kMarginMm;
+    double left = x0 + edge_pad;
+    double top = y0 + edge_pad;
+    double right = x0 + w - edge_pad;
+    double bottom = y0 + h - edge_pad;
+    const double inner_right = x0 + w - kMarginMm;
+    const double inner_top = y0 + kMarginMm;
+    if (room != nullptr) {
+        const double over_cap = room->max_over_mm;
+        const double share_cap = over_cap > kOverMm ? 0.42 : 0.3;
+        const double ox = core::py_min(over_cap, bw * share_cap);
+        const double oy = core::py_min(over_cap, bh * share_cap);
         left = x0 - ox;
         top = y0 - oy;
         right = x0 + w + ox;
@@ -604,12 +611,19 @@ std::optional<std::pair<Box, bool>> find_spot(const Box& rect, std::array<double
             const Box box{x, y, bw, bh};
             if (near) {
                 if (touches_any(box, placed)) continue;
+                if (room != nullptr && (!room->allows(box) || !centre_in(box, rect))) continue;
                 std::vector<double> faces;
-                for (const Figure& f : figs) faces.push_back(overlap(box, head_of(f)));
+                std::vector<double> bodies;
+                for (const Figure& f : figs) {
+                    faces.push_back(overlap(box, head_of(f)));
+                    bodies.push_back(overlap(box, body_of(f)));
+                }
                 const double face = core::py_float_sum(faces);
+                const double body = core::py_float_sum(bodies);
                 const double cx = x + bw / 2;
                 const double cy = y + bh / 2;
-                const double cost = 20000.0 * face / (bw * bh) + std::pow(std::pow(cx - (*near)[0], 2) + std::pow(cy - (*near)[1], 2), 0.5);
+                const double cost = 20000.0 * face / (bw * bh) + 8.0 * body / (bw * bh) +
+                                    std::pow(std::pow(cx - (*near)[0], 2) + std::pow(cy - (*near)[1], 2), 0.5);
                 if (!have || cost < best_cost) {
                     have = true;
                     best_cost = cost;
@@ -625,7 +639,8 @@ std::optional<std::pair<Box, bool>> find_spot(const Box& rect, std::array<double
                 }
                 const double face = core::py_float_sum(faces);
                 const double body = core::py_float_sum(bodies);
-                double cost = 20000.0 * face / (bw * bh) + 3.0 * body / (bw * bh) + 0.6 * over(box, rect);
+                const double over_weight = (room != nullptr && room->max_over_mm > kOverMm) ? 0.15 : 0.6;
+                double cost = 20000.0 * face / (bw * bh) + 3.0 * body / (bw * bh) + over_weight * over(box, rect);
                 if (speaker != nullptr) {
                     const double to_speaker = gap(box, head_of(*speaker));
                     const double cx = x + bw / 2;
@@ -670,7 +685,16 @@ std::optional<std::array<double, 2>> tail_to(const Box& box, const Box& head, co
     const double dy = my - sy;
     const double dist = std::pow(dx * dx + dy * dy, 0.5);
     if (dist < 1e-6) return std::nullopt;
-    // (the first point of the line from the balloon's middle that enters the head box, grown by the gap)
+    const double ux = dx / dist;
+    const double uy = dy / dist;
+    // Measure from the balloon's actual drawn superellipse/capsule wall (`L_p`), not an inscribed L2 ellipse.
+    const double p = (balloon == "capsule" || balloon == "rounded") ? 3.2 : hug_power(balloon);
+    const double keep = balloon == "shout" ? hug_keep(balloon, spiked(balloon)) : 1.0;
+    const double a = core::py_max(1.0, (w / 2) * keep);
+    const double b = core::py_max(1.0, (h / 2) * keep);
+    const double edge =
+        1.0 / core::py_max(1e-6, std::pow(std::pow(std::abs(ux) / a, p) + std::pow(std::abs(uy) / b, p), 1.0 / p));
+
     double enter = 1.0;
     for (int i = 0; i <= 200; ++i) {
         const double t = static_cast<double>(i) / 200;
@@ -683,8 +707,7 @@ std::optional<std::array<double, 2>> tail_to(const Box& box, const Box& head, co
     }
     double tx = sx + dx * enter;
     double ty = sy + dy * enter;
-    if (x <= tx && tx <= x + w && y <= ty && ty <= y + h) {  // (the head is right against the balloon: a short point)
-        const double out = core::py_min(dx != 0 ? (w / 2) / std::abs(dx / dist) : 1e9, dy != 0 ? (h / 2) / std::abs(dy / dist) : 1e9);
+    if (x <= tx && tx <= x + w && y <= ty && ty <= y + h) {  // (the head is right against the balloon: a short point, never entering head)
         double face = dist;
         for (int i = 0; i <= 400; ++i) {
             const double t = static_cast<double>(i) / 400;
@@ -695,18 +718,19 @@ std::optional<std::array<double, 2>> tail_to(const Box& box, const Box& head, co
                 break;
             }
         }
-        const double reach = core::py_max(out + 0.3, core::py_min(out + 2.0, face - 0.5));
-        return std::array<double, 2>{sx + dx / dist * reach, sy + dy / dist * reach};
+        const double reach = core::py_max(edge + 0.4, core::py_min(edge + 2.8, face - 0.6));
+        return std::array<double, 2>{sx + ux * reach, sy + uy * reach};
     }
     const double reach = std::pow(std::pow(tx - sx, 2) + std::pow(ty - sy, 2), 0.5);
-    const double ux = dx / dist;
-    const double uy = dy / dist;
-    const double edge = 1 / core::py_max(1e-6, std::pow(std::pow(ux / (w / 2), 2) + std::pow(uy / (h / 2), 2), 0.5));  // (the ellipse's edge)
-    const double past = core::py_max(kTailPastMm[0], core::py_min(kTailPastMm[1], core::py_min(w, h) / 4));
-    const double longest = core::py_min(edge + past, core::py_max(w, h) / 2 + kTailMaxMm);
-    if (reach > longest) {  // (it points at the mouth and stops well short: the reader's eye does the rest)
-        tx = sx + ux * longest;
-        ty = sy + uy * longest;
+    // When the balloon sits near its speaker (`reach - edge <= 14 mm`), let the tail reach `grown` (`stop` mm short of head).
+    // When the balloon is far across a wide panel (`reach - edge > 14 mm`), clamp protrusion to a clean 5..10.5 mm commercial pointer.
+    if (reach - edge > 14.0) {
+        const double past = std::clamp(core::py_min(w, h) * 0.32, 5.0, 10.5);
+        const double longest = edge + past;
+        if (reach > longest) {
+            tx = sx + ux * longest;
+            ty = sy + uy * longest;
+        }
     }
     return std::array<double, 2>{tx, ty};
 }
@@ -751,6 +775,10 @@ std::pair<std::vector<BalloonPlacement>, std::vector<studio::Issue>> place_page(
         std::vector<Box> placed;
         Room room;
         room.page = page;
+        const bool border_overlap =
+            core::truthy_at(panel, "allow_border_overlap") || core::truthy_at(plan, "allow_border_overlap") ||
+            core::truthy_at(core::py_or(core::py_get(core::py_or(bible, Json::object()), "style"), Json::object()), "allow_border_overlap");
+        if (border_overlap) room.max_over_mm = 14.0;
         for (const auto& [other, r] : compiled.leaf_rects_mm) {
             if (other != slot) room.neighbours.push_back(grow(as_box(r), -2.0));
         }
@@ -769,11 +797,43 @@ std::pair<std::vector<BalloonPlacement>, std::vector<studio::Issue>> place_page(
             const std::string balloon = said.is_null() ? std::string("speech") : core::py_str(said);
             Json style = look_style(kinds.contains(balloon) ? kinds[balloon] : Json::object(), balloon);
             if (balloon == "aside") style["rotate_deg"] = li % 2 == 0 ? kAsideTilt : -kAsideTilt;  // (呟き: leaning one way then the other)
+            double sfx_scale = 1.0;
+            if (const Json line_scale = core::py_get(line, "scale"); !line_scale.is_null() && line_scale.is_number()) {
+                const double sc = std::clamp(core::to_float(line_scale), 0.4, 2.5);
+                if (balloon == "sfx") {
+                    sfx_scale = sc;
+                    style["size_mm"] = core::py_round(kSfxEmMm * sc, 2);
+                } else {
+                    const double base_em = core::to_float(core::py_or(core::py_get(style, "size_mm"), Json(kEmMm)));
+                    style["size_mm"] = core::py_round(base_em * sc, 2);
+                }
+            } else if (balloon == "sfx") {
+                const Json sfx_look = kinds.contains("sfx") ? kinds["sfx"] : Json::object();
+                if (const Json look_sc = core::py_get(sfx_look, "scale"); !look_sc.is_null() && look_sc.is_number()) {
+                    sfx_scale = std::clamp(core::to_float(look_sc), 0.4, 2.5);
+                    if (std::abs(sfx_scale - 1.0) > 1e-3) style["size_mm"] = core::py_round(kSfxEmMm * sfx_scale, 2);
+                }
+            }
+            if (const Json rot = core::py_get(line, "rotate_deg"); !rot.is_null() && rot.is_number()) {
+                style["rotate_deg"] = core::py_round(std::clamp(core::to_float(rot), -60.0, 60.0), 2);
+            }
+            if (const Json arc_v = core::py_get(line, "arc"); !arc_v.is_null() && arc_v.is_number()) {
+                style["arc"] = core::py_round(std::clamp(core::to_float(arc_v), -1.0, 1.0), 3);
+            }
+            if (const Json out_mm = core::py_get(line, "outline_mm"); !out_mm.is_null() && out_mm.is_number()) {
+                const double omm = std::clamp(core::to_float(out_mm), 0.0, 3.0);
+                style["outline_mm"] = core::py_round(omm, 2);
+                if (omm > 0.0 && !style.contains("outline_rgb")) style["outline_rgb"] = Json::array({255, 255, 255});
+            }
             const double em = core::to_float(core::py_or(core::py_get(style, "size_mm"), Json(kEmMm)));
             const std::vector<std::string> breaks = strings_of(core::py_get(line, "breaks", Json::array()));
             // (fukidashi@1: a line that says no kind, one tall column, is said in a capsule; a kind that is said is kept)
             const std::string drawn = shape_for(breaks, said, em);
-            const std::array<double, 2> size = measure(breaks, drawn, em);
+            std::array<double, 2> size = measure(breaks, drawn, em);
+            if (drawn == "sfx" && std::abs(sfx_scale - 1.0) > 1e-3) {
+                size[0] *= sfx_scale;
+                size[1] *= sfx_scale;
+            }
             const Json beat_id = core::py_get(line, "beat_id");
             const Json speaker_id = speakers.is_object() && beat_id.is_string() && speakers.contains(beat_id.get<std::string>())
                                         ? speakers[beat_id.get<std::string>()]

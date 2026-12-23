@@ -16,7 +16,12 @@ namespace genko::service::finish {
 bool regions_stale(const core::Json& panel);
 // finish.region_figures(panel): the faces and people reported in the adopted art, as the lettering's figures.
 std::vector<Figure> region_figures(const core::Json& panel);
-// finish.plan(episode, page): (ops, notes) — the finishing pass's ops and what each does, for the preview.
-std::pair<core::Json, core::Json> plan(const core::Document& doc, const core::Page& page);
+struct Options {
+    bool move_misread = false;
+    bool skip_art_fx = false;
+};
+
+// finish.plan(episode, page, options): (ops, notes) — the finishing pass's ops and what each does, for the preview.
+std::pair<core::Json, core::Json> plan(const core::Document& doc, const core::Page& page, Options options = {});
 
 }  // namespace genko::service::finish

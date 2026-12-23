@@ -75,6 +75,7 @@ Json layer_brief(const core::Layer& layer, bool colour_model) {
     if (core::py_truthy(layer.parent_id)) out["parent_id"] = layer.parent_id;
     if (layer.reference) out["reference"] = true;
     if (!layer.panel_clip) out["panel_clip"] = false;
+    if (layer.above_frames) out["above_frames"] = true;
     // (color-model@1, on a page of a colour model alone: the precision its pixels are kept in)
     if (colour_model) {
         try {  // (pixels this build cannot read — a read-only book's — have none said)

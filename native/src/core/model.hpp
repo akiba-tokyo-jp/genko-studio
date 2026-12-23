@@ -264,6 +264,8 @@ struct Layer {
     // PC5 I-a (blend-channels@1): 混合オプション → チャンネル — for each colour channel of its page (RGB, CMYK, Lab, grey) whether
     // it blends; one left out keeps what is under the layer there. Empty: every channel blends (as every layer before it).
     std::vector<bool> blend_channels;
+    // buchinuki@1: when true, the layer is composited above panel frame borders and gutter fill (still below speech balloons).
+    bool above_frames = false;
 
     std::size_t stroke_count() const { return strokes ? strokes->items.size() : 0; }
 };

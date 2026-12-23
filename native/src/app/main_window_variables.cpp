@@ -172,8 +172,8 @@ void MainWindow::data_sets_to_files() {
 
 void MainWindow::import_data_sets() {
     if (current_page() == nullptr) return;
-    const core::Variables variables = core::variables_of(book());
-    if (variables.defs.empty()) {
+    const auto variables = std::make_shared<const core::Variables>(core::variables_of(book()));
+    if (variables->defs.empty()) {
         flash(QStringLiteral("原稿に変数がありません（ページ → 変数 → 定義… で定義してから読み込みます）"), 5000, true);
         return;
     }
@@ -227,7 +227,7 @@ void MainWindow::import_data_sets() {
             if (in.size() > (64ll << 20)) throw core::Error("value", "the text file is larger than 64 MiB");
             const QByteArray bytes = in.readAll();
             std::string read_text(bytes.constData(), static_cast<std::size_t>(bytes.size()));
-            std::vector<formats::CsvOutside> seen = formats::data_sets_outside(read_text, variables, options);
+            std::vector<formats::CsvOutside> seen = formats::data_sets_outside(read_text, *variables, options);
             return std::pair<std::string, std::vector<formats::CsvOutside>>{std::move(read_text), std::move(seen)};
         });
     } catch (const std::exception& error) {
@@ -254,7 +254,7 @@ void MainWindow::import_data_sets() {
     }
     formats::CsvRead read;
     try {
-        read = off_ui([text, variables, options] { return formats::read_data_sets_csv(text, variables, options); });
+        read = off_ui([text, variables, options] { return formats::read_data_sets_csv(text, *variables, options); });
     } catch (const std::exception& error) {
         drop_fresh();
         flash(QStringLiteral("読み込めませんでした: %1").arg(wording::error(QString::fromUtf8(error.what()))), 6000, true);

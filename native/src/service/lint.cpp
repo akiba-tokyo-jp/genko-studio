@@ -10,8 +10,10 @@
 #include "core/pyconv.hpp"
 #include "core/pyops.hpp"
 #include "render/font_files.hpp"
+#include "render/text/fonts.hpp"
 #include "service/fxwords.hpp"
 #include "service/komawari_shape.hpp"
+#include "service/letter.hpp"
 #include "service/pyfmt.hpp"
 #include "service/result.hpp"
 #include "service/text.hpp"
@@ -418,6 +420,31 @@ std::vector<Issue> lint_name_plan(const Json& plan, const Json& script, const Js
                 at = placed.end() - 1;
             }
             at->second.push_back(lpath);
+            {
+                const Json looks_map = letter::looks(bible);
+                const std::string bkind = core::py_get(line, "balloon").is_null() ? std::string("speech") : core::py_str(core::py_get(line, "balloon"));
+                const Json lspec = looks_map.contains(bkind) ? looks_map[bkind] : Json::object();
+                const std::string fkey = core::truthy_at(lspec, "font") ? core::py_str(lspec["font"]) : std::string();
+                const core::fonts::Entry* fentry = !fkey.empty() ? core::fonts::find(fkey) : nullptr;
+                if (fentry != nullptr && fentry->kanji != "full") {
+                    const std::string btext = core::py_str(core::py_get(info["beat"], "text", Json("")));
+                    bool has_kanji = false;
+                    for (char32_t cp : render::text::u32(btext)) {
+                        if ((cp >= 0x3400 && cp <= 0x4DBF) || (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0xF900 && cp <= 0xFAFF)) {
+                            has_kanji = true;
+                            break;
+                        }
+                    }
+                    if (has_kanji) {
+                        const core::fonts::Entry* partner = !fentry->fallback.empty() ? core::fonts::find(fentry->fallback) : nullptr;
+                        const std::string partner_name = partner != nullptr ? partner->label : std::string("補完用の書体");
+                        issues.push_back(warning("font_kanji_fallback", lpath + "/balloon",
+                                                 "書体「" + fentry->label + "」は漢字が" + (fentry->kanji == "none" ? "入っていない" : "一部に限られる") +
+                                                     "ため、漢字は「" + partner_name + "」で補って描かれる",
+                                                 "漢字も同じ書体で統一するなら漢字がそろった書体を選ぶ"));
+                    }
+                }
+            }
             std::string text;
             std::vector<std::string> breaks;
             for (const Json& part : core::iterate(core::py_get(line, "breaks", Json::array()))) {

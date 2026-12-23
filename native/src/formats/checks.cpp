@@ -388,7 +388,7 @@ std::optional<Json> candidate_for(const core::Page& page, const core::Layer& lay
     if (frame == nullptr) return std::nullopt;
     for (const Json& c : candidates_of(*frame)) {
         const Json* id = core::dict_get(c, "id");
-        if (core::py_equals(id != nullptr ? *id : Json(nullptr), *cand_id)) return c;
+        if (core::py_equals(id != nullptr ? *id : Json(nullptr), *cand_id)) return std::optional<Json>(c);
     }
     return std::nullopt;
 }

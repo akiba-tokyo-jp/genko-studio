@@ -8,6 +8,22 @@
 
 #include <nlohmann/json.hpp>
 
+// nlohmann::json 3.11.3 + C++20 libstdc++ 15: prevent basic_json::operator std::optional<ordered_json>()
+// from competing with std::optional<ordered_json>::optional(const ordered_json&).
+NLOHMANN_JSON_NAMESPACE_BEGIN
+template <>
+struct adl_serializer<std::optional<ordered_json>> {
+    template <typename BasicJsonType>
+    static void to_json(BasicJsonType& j, const std::optional<ordered_json>& val) {
+        if (val.has_value()) {
+            j = *val;
+        } else {
+            j = nullptr;
+        }
+    }
+};
+NLOHMANN_JSON_NAMESPACE_END
+
 namespace genko::core {
 
 // Every JSON value in Genko. Objects keep their keys in the order they were read or set (Python's dicts do),

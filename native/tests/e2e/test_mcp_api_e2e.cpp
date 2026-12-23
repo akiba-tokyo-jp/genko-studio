@@ -381,7 +381,8 @@ const char* const kTools[] = {"projects", "create_project", "status", "next", "i
                               "import_images", "candidates", "review_candidates", "adopt", "request_fix", "report_regions",
                               "finish_page", "preflight", "export_proof", "check", "undo", "export", "record_chat_approval",
                               "export_status", "upscale", "derive", "import_name", "analyze_name", "propose_lines", "proposals",
-                              "review_page", "ask_human", "set_bible", "set_script", "submit_name", "layout_ideas", "figure_poses", "take_panel_art", "style_catalog",
+                              "review_page", "ask_human", "set_bible", "set_script", "submit_name", "layout_ideas", "figure_poses", "take_panel_art",
+                              "page_requests", "take_page_art", "style_catalog",
                               "use_style", "apply_ops", "record_review", "request_approval", "tickets", "resolve_ticket"};
 
 }  // namespace
@@ -439,7 +440,7 @@ private slots:
                 schemas.addData(QByteArray::fromStdString(str(t["name"]) + "\n" + genko::core::dump_python(t["inputSchema"]) + "\n"));
             }
             const QByteArray got = schemas.result().toHex();
-            QVERIFY2(got == QByteArrayLiteral("ec280269e34e99dc90a62b766e2701f1dee011c6bdf61caf9211ac4eea6ef7b8"), got.constData());
+            QVERIFY2(got == QByteArrayLiteral("197ab822a4b3dd1e756abc9037c9ef474483261fe9691f4b8b6159fc5541a0b1"), got.constData());
         }
         for (const char* person : {"approve", "approve_name", "approve_art", "approve_sheet", "chat_approval", "revoke", "comment",
                                    "accept_proposal", "reject_proposal", "close_ticket", "reopen_ticket", "export_book", "upscalers"}) {

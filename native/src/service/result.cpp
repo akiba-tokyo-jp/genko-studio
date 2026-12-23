@@ -34,9 +34,13 @@ Json ToolResult::to_dict() const {
     Json listed = Json::array();
     for (const Issue* issue : sorted) listed.push_back(issue->to_json());
     out["issues"] = std::move(listed);
-    Json paths = Json::array();
-    for (const std::string& file : files) paths.push_back(file);
-    out["files"] = std::move(paths);
+    if (files.empty() && data.is_object() && data.contains("files") && data["files"].is_object()) {
+        out["files"] = data["files"];
+    } else {
+        Json paths = Json::array();
+        for (const std::string& file : files) paths.push_back(file);
+        out["files"] = std::move(paths);
+    }
     return out;
 }
 

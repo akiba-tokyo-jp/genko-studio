@@ -26,7 +26,7 @@ TAG = VERSION.replace(".", "")
 LAYOUT = {
     "windows": {"repo": f"{BASE}/windows_x86/desktop/qt6_{TAG}/qt6_{TAG}_msvc2022_64", "arch": "win64_msvc2022_64",
                 "dir": "msvc2022_64", "extra": ("d3dcompiler_47", "opengl32sw")},
-    "linux": {"repo": f"{BASE}/linux_x64/desktop/qt6_{TAG}/qt6_{TAG}", "arch": "linux_gcc_64", "dir": "gcc_64", "extra": ()},
+    "linux": {"repo": f"{BASE}/linux_x64/desktop/qt6_{TAG}/qt6_{TAG}", "arch": "linux_gcc_64", "dir": "gcc_64", "extra": ("icu",)},
 }
 WANTED = ("qtbase", "qtsvg", "qttools", "qttranslations", "qtimageformats")
 
@@ -81,14 +81,22 @@ def main() -> int:
             # <version>/<arch>/. Unpack into a scratch folder and move whichever it is into place.
             scratch = args.out / "_unpack"
             shutil.rmtree(scratch, ignore_errors=True)
-            subprocess.run([seven, "x", "-y", f"-o{scratch}", str(target)], check=True, stdout=subprocess.DEVNULL)
+            res = subprocess.run([seven, "x", "-snld20", "-y", f"-o{scratch}", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if res.returncode != 0:
+                shutil.rmtree(scratch, ignore_errors=True)
+                subprocess.run([seven, "x", "-y", f"-o{scratch}", str(target)], check=True, stdout=subprocess.DEVNULL)
             nested = scratch / VERSION / layout["dir"]
             source = nested if nested.is_dir() else scratch
-            prefix.mkdir(parents=True, exist_ok=True)
-            for item in source.rglob("*"):
-                if item.is_file():
-                    dest = prefix / item.relative_to(source)
+            target_root = (prefix / "lib") if (args.os == "linux" and archive.startswith("icu-")) else prefix
+            target_root.mkdir(parents=True, exist_ok=True)
+            for item in list(source.rglob("*")):
+                if item.is_symlink() or item.is_file():
+                    if item.is_dir() and not item.is_symlink():
+                        continue
+                    dest = target_root / item.relative_to(source)
                     dest.parent.mkdir(parents=True, exist_ok=True)
+                    if dest.exists() or dest.is_symlink():
+                        dest.unlink()
                     shutil.move(str(item), dest)
             shutil.rmtree(scratch, ignore_errors=True)
             target.unlink()

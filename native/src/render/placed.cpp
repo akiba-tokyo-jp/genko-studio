@@ -16,11 +16,14 @@
 #include "core/pynum.hpp"
 #include "core/pyops.hpp"
 #include "render/draw.hpp"
+#include "render/matting.hpp"
 #include "render/not_yet_ported.hpp"
 #include "render/page.hpp"
 #include "render/page_internal.hpp"
 #include "render/png.hpp"
 #include "render/screentone.hpp"
+#include "render/segment/segment.hpp"
+#include "render/selection_ext.hpp"
 #include "storage/asset_store.hpp"
 
 namespace genko::render {
@@ -210,8 +213,35 @@ bool kind_in(const Json& region, std::initializer_list<const char*> kinds) {
 // for an infinity). A mask's corners are drawn from these as Pillow takes Python's ints (its own (int) cast of each).
 double px_whole(double mm, int dpi) { return core::py_max(1.0, core::py_round_whole(mm / 25.4 * dpi)); }
 
+bool use_grabcut_masks(const Json& merged) {
+    if (merged.is_object()) {
+        const auto mask_it = merged.find("mask_mode");
+        if (mask_it != merged.end() && !mask_it->is_null()) return core::py_equals(*mask_it, Json("grabcut"));
+        const auto preset_it = merged.find("preset");
+        if (preset_it != merged.end() && core::py_equals(*preset_it, Json("manga_rich"))) return true;
+    }
+    return false;
+}
+
+segment::RgbImage to_rgb_guide(const Image& rgb_image) {
+    const Image rgb = rgb_image.mode() == "RGB" ? rgb_image : rgb_image.convert("RGB");
+    const std::size_t w = static_cast<std::size_t>(rgb.width());
+    const std::size_t h = static_cast<std::size_t>(rgb.height());
+    const std::string raw = rgb.tobytes();
+    segment::RgbImage out(w, h);
+    const std::size_t total = w * h;
+    for (std::size_t i = 0; i < total; ++i) {
+        const auto r = static_cast<unsigned char>(raw[i * 3]);
+        const auto g = static_cast<unsigned char>(raw[i * 3 + 1]);
+        const auto b = static_cast<unsigned char>(raw[i * 3 + 2]);
+        out.px[i] = {static_cast<float>(r) / 255.0f, static_cast<float>(g) / 255.0f, static_cast<float>(b) / 255.0f};
+    }
+    return out;
+}
+
 // render._face_mask: white ellipses, softened at the edge, where the panel's reported faces are (in the art's pixels).
-std::optional<Image> face_mask(const core::Layer& layer, const core::Page& page, Size size, int dpi, Point origin) {
+std::optional<Image> face_mask(const core::Layer& layer, const core::Page& page, Size size, int dpi, Point origin,
+                               const Image* hair_grey = nullptr, double black_point = 40.0) {
     const auto panel = panel_of_layer(layer, page);
     if (!panel) return std::nullopt;
     std::vector<Json> faces;
@@ -228,14 +258,22 @@ std::optional<Image> face_mask(const core::Layer& layer, const core::Page& page,
             draw.ellipse(BoxF{x0, y0, x0 + px_whole(divided(rect[2]), dpi), y0 + px_whole(divided(rect[3]), dpi)}, Ink(255));
         }
     }
-    return mask.filter(Filter::gaussian_blur(core::py_max(1.0, dpi / 100.0)));
+    Image soft = mask.filter(Filter::gaussian_blur(core::py_max(1.0, dpi / 100.0)));
+    if (hair_grey != nullptr) {
+        // Protect dark hair bangs/side-locks inside the face ellipse from being washed out into gray halos.
+        const double cutoff = black_point + 18.0;
+        const Image not_hair = hair_grey->point([cutoff](int v) { return v > cutoff ? 255 : 0; })
+                                   .filter(Filter::gaussian_blur(core::py_max(0.8, dpi / 300.0)));
+        soft = chops::multiply(soft, not_hair);
+    }
+    return soft;
 }
 
 // render._clothes_masks: (solid black, white): the reported people whose bible says their clothes print that way, less
 // their faces (and the hair above them).
 std::pair<std::optional<Image>, std::optional<Image>> clothes_masks(const core::Layer& layer, const core::Page& page,
                                                                     const core::Document* episode, Size size, int dpi,
-                                                                    Point origin) {
+                                                                    Point origin, const segment::RgbImage* guide_rgb = nullptr) {
     if (episode == nullptr || !layer.frame_id || layer.frame_id->empty()) return {};
     std::vector<std::pair<Json, Json>> values;  // {c.get("id"): (c.get("look") or {}).get("clothes_value")}
     for (const Json& c : core::iterate(episode->bible.characters)) {
@@ -269,7 +307,170 @@ std::pair<std::optional<Image>, std::optional<Image>> clothes_masks(const core::
         }
         if (bodies.empty()) continue;
         Image mask = Image::create("L", size, Ink(0));
-        {
+        if (guide_rgb != nullptr && guide_rgb->w >= 8 && guide_rgb->h >= 8) {
+            const segment::ImageSampler sampler(*guide_rgb);
+            const segment::Rect canvas{0, 0, size.width, size.height};
+            const std::size_t gw = guide_rgb->w;
+            const std::size_t gh = guide_rgb->h;
+            const bool is_beta = std::string_view(value) == "beta";
+            for (const Json& rect : bodies) {
+                const double x0 = px_whole(divided(rect[0]), dpi) - origin.x;
+                const double y0 = px_whole(divided(rect[1]), dpi) - origin.y;
+                const double x1 = x0 + px_whole(divided(rect[2]), dpi);
+                const double y1 = y0 + px_whole(divided(rect[3]), dpi);
+                const segment::Rect seed{std::clamp(static_cast<int>(std::floor(x0)), 0, size.width),
+                                         std::clamp(static_cast<int>(std::floor(y0)), 0, size.height),
+                                         std::clamp(static_cast<int>(std::ceil(x1)), 0, size.width),
+                                         std::clamp(static_cast<int>(std::ceil(y1)), 0, size.height)};
+                if (seed.width() < 4 || seed.height() < 4) continue;
+
+                // Build a closed foreground cloth support gate inside `seed` so GrabCut boundary leakage or fallback
+                // never crushes bright open sky/railing background strips inside `person` rect_mm to solid black.
+                const int sx0 = std::clamp(seed.x0, 0, static_cast<int>(gw));
+                const int sy0 = std::clamp(seed.y0, 0, static_cast<int>(gh));
+                const int sx1 = std::clamp(seed.x1, sx0, static_cast<int>(gw));
+                const int sy1 = std::clamp(seed.y1, sy0, static_cast<int>(gh));
+                const int bw = sx1 - sx0;
+                const int bh = sy1 - sy0;
+                std::vector<float> cloth_gate(gw * gh, 0.0f);
+                if (bw >= 4 && bh >= 4) {
+                    std::vector<std::uint8_t> raw_fg(static_cast<std::size_t>(bw * bh), 0);
+                    for (int yy = 0; yy < bh; ++yy) {
+                        for (int xx = 0; xx < bw; ++xx) {
+                            const auto& c = guide_rgb->px[static_cast<std::size_t>(sy0 + yy) * gw + static_cast<std::size_t>(sx0 + xx)];
+                            const float lum = 0.299f * c[0] + 0.587f * c[1] + 0.114f * c[2];
+                            if (is_beta ? (lum < 0.80f) : (lum < 0.96f)) {
+                                raw_fg[static_cast<std::size_t>(yy * bw + xx)] = 1;
+                            }
+                        }
+                    }
+                    // Morphological closing (dilate then erode) preserves small white buttons, collars, and folds inside dark clothes.
+                    const int close_r = std::clamp(dpi / 110, 2, 7);
+                    std::vector<std::uint8_t> dil(static_cast<std::size_t>(bw * bh), 0);
+                    for (int yy = 0; yy < bh; ++yy) {
+                        const int ny0 = std::max(0, yy - close_r);
+                        const int ny1 = std::min(bh - 1, yy + close_r);
+                        for (int xx = 0; xx < bw; ++xx) {
+                            const int nx0 = std::max(0, xx - close_r);
+                            const int nx1 = std::min(bw - 1, xx + close_r);
+                            std::uint8_t hit = 0;
+                            for (int ky = ny0; ky <= ny1 && !hit; ++ky) {
+                                for (int kx = nx0; kx <= nx1; ++kx) {
+                                    if (raw_fg[static_cast<std::size_t>(ky * bw + kx)] != 0) {
+                                        hit = 1;
+                                        break;
+                                    }
+                                }
+                            }
+                            dil[static_cast<std::size_t>(yy * bw + xx)] = hit;
+                        }
+                    }
+                    std::vector<std::uint8_t> closed(static_cast<std::size_t>(bw * bh), 0);
+                    for (int yy = 0; yy < bh; ++yy) {
+                        const int ny0 = std::max(0, yy - close_r);
+                        const int ny1 = std::min(bh - 1, yy + close_r);
+                        for (int xx = 0; xx < bw; ++xx) {
+                            const int nx0 = std::max(0, xx - close_r);
+                            const int nx1 = std::min(bw - 1, xx + close_r);
+                            std::uint8_t all_on = 1;
+                            for (int ky = ny0; ky <= ny1 && all_on; ++ky) {
+                                for (int kx = nx0; kx <= nx1; ++kx) {
+                                    if (dil[static_cast<std::size_t>(ky * bw + kx)] == 0) {
+                                        all_on = 0;
+                                        break;
+                                    }
+                                }
+                            }
+                            closed[static_cast<std::size_t>(yy * bw + xx)] = all_on;
+                        }
+                    }
+                    // Keep only foreground components connected to the central horizontal band of `seed`.
+                    std::vector<std::uint8_t> visited(static_cast<std::size_t>(bw * bh), 0);
+                    std::vector<int> queue;
+                    queue.reserve(static_cast<std::size_t>(bw * bh / 2));
+                    const int cx0 = bw / 5;
+                    const int cx1 = std::max(cx0 + 1, bw - bw / 5);
+                    for (int yy = 0; yy < bh; ++yy) {
+                        for (int xx = cx0; xx < cx1; ++xx) {
+                            const std::size_t idx = static_cast<std::size_t>(yy * bw + xx);
+                            if (closed[idx] != 0 && visited[idx] == 0) {
+                                visited[idx] = 1;
+                                queue.push_back(static_cast<int>(idx));
+                            }
+                        }
+                    }
+                    std::size_t qhead = 0;
+                    while (qhead < queue.size()) {
+                        const int cur = queue[qhead++];
+                        const int cy = cur / bw;
+                        const int cx = cur % bw;
+                        for (int dy = -1; dy <= 1; ++dy) {
+                            const int ny = cy + dy;
+                            if (ny < 0 || ny >= bh) continue;
+                            for (int dx = -1; dx <= 1; ++dx) {
+                                const int nx = cx + dx;
+                                if (nx < 0 || nx >= bw) continue;
+                                const std::size_t nidx = static_cast<std::size_t>(ny * bw + nx);
+                                if (closed[nidx] != 0 && visited[nidx] == 0) {
+                                    visited[nidx] = 1;
+                                    queue.push_back(static_cast<int>(nidx));
+                                }
+                            }
+                        }
+                    }
+                    for (int yy = 0; yy < bh; ++yy) {
+                        for (int xx = 0; xx < bw; ++xx) {
+                            if (visited[static_cast<std::size_t>(yy * bw + xx)] != 0) {
+                                cloth_gate[static_cast<std::size_t>(sy0 + yy) * gw + static_cast<std::size_t>(sx0 + xx)] = 1.0f;
+                            }
+                        }
+                    }
+                    cloth_gate = matting::guided_filter_color(*guide_rgb, cloth_gate, 2, 1e-3f);
+                }
+
+                bool segmented = false;
+                if (seed.width() >= 8 && seed.height() >= 8) {
+                    if (const auto region = segment::object_select(sampler, canvas, seed, 64'000);
+                        region && !region->box.empty()) {
+                        std::vector<float> refined = selection_ext::from_l(selection_ext::region_image(*region, size));
+                        std::size_t lit_in_seed = 0;
+                        const std::size_t seed_area = static_cast<std::size_t>(std::max(1, bw * bh));
+                        for (int yy = sy0; yy < sy1; ++yy) {
+                            for (int xx = sx0; xx < sx1; ++xx) {
+                                if (refined[static_cast<std::size_t>(yy) * gw + static_cast<std::size_t>(xx)] >= 0.5f) ++lit_in_seed;
+                            }
+                        }
+                        // Reject full-box rectangle leakage (>92% of seed lit); otherwise intersect beta with closed cloth support.
+                        if (lit_in_seed * 100 <= seed_area * 92) {
+                            refined = matting::guided_filter_color(*guide_rgb, refined, 2, 1e-3f);
+                            if (is_beta && refined.size() == cloth_gate.size()) {
+                                for (std::size_t i = 0; i < refined.size(); ++i) {
+                                    refined[i] = std::min(refined[i], std::clamp(cloth_gate[i] * 1.15f, 0.0f, 1.0f));
+                                }
+                            }
+                            mask = chops::lighter(mask, selection_ext::to_l(refined, size));
+                            segmented = true;
+                        }
+                    }
+                }
+                if (!segmented) {
+                    // Never fall back to a solid bounding-box rectangle when guide_rgb is present: use the connected cloth silhouette.
+                    mask = chops::lighter(mask, selection_ext::to_l(cloth_gate, size));
+                }
+            }
+            {
+                Draw draw(mask);
+                for (const Json& r : regions) {
+                    if (!kind_in(r, {"face", "head"})) continue;
+                    const Json& rect = r["rect_mm"];
+                    const double left = minus(rect[0], times(rect[2], 0.15));
+                    const double x0 = px_whole(left, dpi) - origin.x;
+                    const double top = minus(rect[1], times(rect[3], 0.3));
+                    const double y0 = px_whole(top, dpi) - origin.y;
+                    draw.ellipse(BoxF{x0, y0, x0 + px_whole(times(rect[2], 1.3), dpi), y0 + px_whole(times(rect[3], 1.45), dpi)}, Ink(0));
+                }
+            }
+        } else {
             Draw draw(mask);
             for (const Json& rect : bodies) {
                 const double x0 = px_whole(divided(rect[0]), dpi) - origin.x;
@@ -286,7 +487,7 @@ std::pair<std::optional<Image>, std::optional<Image>> clothes_masks(const core::
                 draw.ellipse(BoxF{x0, y0, x0 + px_whole(times(rect[2], 1.3), dpi), y0 + px_whole(times(rect[3], 1.45), dpi)}, Ink(0));
             }
         }
-        Image soft = mask.filter(Filter::gaussian_blur(core::py_max(1.0, dpi / 150.0)));
+        Image soft = mask.filter(Filter::gaussian_blur(core::py_max(1.0, dpi / (guide_rgb != nullptr ? 240.0 : 150.0))));
         if (std::string_view(value) == "beta") {
             out.first = std::move(soft);
         } else {
@@ -354,7 +555,8 @@ Image finish_placed(const Image& fitted, const core::Layer& layer, const core::P
     const Image rgba = fitted.mode() == "RGBA" ? fitted : fitted.convert("RGBA");
     const Image alpha = rgba.getchannel(3);
     const Image white = Image::create("RGBA", rgba.size(), Ink{255, 255, 255, 255});
-    const Image grey = alpha_composite(white, rgba).convert("L");
+    const Image over_white = alpha_composite(white, rgba);
+    const Image grey = over_white.convert("L");
     if (to == Json("ink")) {  // extracted line art: pure black lines, transparent elsewhere
         const Image ink = grey.point([](int v) { return v < 128 ? 255 : 0; });
         Image out = Image::create("RGBA", rgba.size(), Ink{0, 0, 0, 0});
@@ -370,8 +572,13 @@ Image finish_placed(const Image& fitted, const core::Layer& layer, const core::P
     spread_into(merged, style);
     spread_into(merged, layer.finish ? core::py_or(*layer.finish, Json::object()) : Json::object());
     const screentone::Finish finish = screentone::Finish::from_dict(merged);
-    const auto [dark, light] = clothes_masks(layer, page, episode, rgba.size(), dpi, origin);
-    const auto faces = face_mask(layer, page, rgba.size(), dpi, origin);
+    const bool smart_masks = use_grabcut_masks(merged);
+    std::optional<segment::RgbImage> guide_rgb;
+    if (smart_masks) guide_rgb = to_rgb_guide(over_white);
+    const auto [dark, light] =
+        clothes_masks(layer, page, episode, rgba.size(), dpi, origin, guide_rgb ? &*guide_rgb : nullptr);
+    const auto faces =
+        face_mask(layer, page, rgba.size(), dpi, origin, smart_masks ? &grey : nullptr, finish.number("black"));
     const Image done = screentone::finish_gray(grey, finish, dpi, mode == "print" && dots, origin, faces ? &*faces : nullptr,
                                                dark ? &*dark : nullptr, light ? &*light : nullptr);
     Image out = done.convert("RGBA");

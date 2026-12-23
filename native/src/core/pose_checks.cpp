@@ -361,7 +361,10 @@ std::vector<Issue> check_file(const Json& file) {
             }
         }
     }
-    if (!file.contains("poses") || !file["poses"].is_array()) return out.empty() ? std::vector<Issue>{{"file", "no poses"}} : out;
+    if (!file.contains("poses") || !file["poses"].is_array()) {
+        if (out.empty()) out.push_back(Issue{"file", "no poses"});
+        return out;
+    }
     std::set<std::string> ids;
     std::size_t last_category = 0;
     for (const Json& p : file["poses"]) {

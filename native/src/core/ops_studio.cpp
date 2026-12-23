@@ -1462,7 +1462,7 @@ void adopt_candidate(OpContext& c, const StudioHooks& hooks) {
     Json& panel = panel_of(frame);
     const std::string to = text_or(c.op, "to", "art");
     if (!in_names(Json(to), kAdoptTargets)) throw OpError("to must be one of " + tuple_repr(kAdoptTargets));
-    if (to != "draft" && !page.name_ok) {
+    if (to != "draft" && !page_named_or_autonomy(doc, page)) {
         throw OpError("page " + page.index.repr() + ": art can be adopted only after the name is approved");
     }
     const Json candidates = py_get(panel, "candidates", Json::array());
@@ -1486,8 +1486,11 @@ void adopt_candidate(OpContext& c, const StudioHooks& hooks) {
     layer.asset = subscript(cand, "asset").is_string() ? std::optional<std::string>(cand["asset"].get<std::string>())
                                                        : std::optional<std::string>(py_str(cand["asset"]));
     layer.source = Json::object({{"candidate", subscript(cand, "id")}, {"request", dget(cand, "request")}, {"to", to}});
+    if (c.op.contains("above_frames")) layer.above_frames = py_truthy(op_get(c.op, "above_frames"));
     const Json clip_given = op_get(c.op, "clip_to");
-    const std::string clip_to = py_truthy(clip_given) ? py_str(clip_given) : (frame.bleed ? "bleed" : "frame");
+    const std::string clip_to = py_truthy(clip_given) ? py_str(clip_given)
+                                : layer.above_frames  ? std::string("none")
+                                                      : (frame.bleed ? "bleed" : "frame");
     const Json px = py_or(dget(cand, "px"), Json::array({1, 1}));
     const std::string fit = text_or(c.op, "fit", "cover");
     const std::vector<Json> offset = offset_of(c.op);
@@ -1607,6 +1610,7 @@ void set_placement(OpContext& c, const StudioHooks& hooks) {
     const double scale = scale_of(c.op);
     const double pad = pad_of(cand != nullptr && py_truthy(*cand) ? *cand : Json::object());
     Layer& layer = page.layers[*found];
+    if (c.op.contains("above_frames")) layer.above_frames = py_truthy(op_get(c.op, "above_frames"));
     place(page, &frame, layer, px, fit, clip_to, offset, scale, pad);
     const std::optional<Rect> after = layer.placement_mm;
     if (to == "art" && before && after && before->width > Num(0) && before->height > Num(0)) {
@@ -1648,7 +1652,7 @@ void place_asset(OpContext& c, const StudioHooks& hooks) {
     else if (to == "name") role = LayerRole::Name;
     else throw OpError("to must be art, bg, draft or name");
     Page& page = doc.edit_page(at);
-    if ((to == "art" || to == "bg") && doc.strict_gates && !page.name_ok) {
+    if ((to == "art" || to == "bg") && doc.strict_gates && !page_named_or_autonomy(doc, page)) {
         throw OpError("page " + page.index.repr() + ": approve the name first (strict_gates)");
     }
     const Frame* frame = truthy_at(c.op, "frame_id") ? &leaf(page, c.op["frame_id"]) : nullptr;
@@ -1662,6 +1666,7 @@ void place_asset(OpContext& c, const StudioHooks& hooks) {
     if (frame != nullptr) layer.frame_id = frame->id;
     layer.asset = asset;
     layer.source = Json::object({{"asset", asset}, {"to", to}, {"by", c.actor.name()}});
+    if (c.op.contains("above_frames")) layer.above_frames = py_truthy(op_get(c.op, "above_frames"));
     if (truthy_at(c.op, "placement_mm")) {
         // an explicit position (e.g. a scanned name aligned to the page): the whole image goes there
         const std::vector<double> box = unpack_floats(c.op["placement_mm"], 4);
@@ -1671,7 +1676,7 @@ void place_asset(OpContext& c, const StudioHooks& hooks) {
         layer.title = text_or(c.op, "title", layer.title);
     } else {
         const std::string fit = text_or(c.op, "fit", "cover");
-        const std::string clip_to = text_or(c.op, "clip_to", frame != nullptr ? "frame" : "none");
+        const std::string clip_to = text_or(c.op, "clip_to", (!layer.above_frames && frame != nullptr) ? "frame" : "none");
         place(page, frame, layer, Json::array({px.first, px.second}), fit, clip_to, {Json(0.0), Json(0.0)}, 1.0, 0.0);
         layer.title = text_or(c.op, "title", layer.title);
     }

@@ -55,8 +55,8 @@ const std::vector<ToolSpec>& table() {
          R"(--root 配下のプロジェクト一覧。)",
          {{"session", Kind::Str, true, Json()}}},
         {"create_project",
-         R"(新しいプロジェクトを作る。name は --root からの相対名（例 summer.genko）。spec_preset: commercial-b4 / a4-mono / webtoon。)",
-         {{"name", Kind::Str, false, std::nullopt}, {"title", Kind::Str, false, std::nullopt}, {"pages", Kind::Int, false, std::nullopt}, {"spec_preset", Kind::Str, false, Json("commercial-b4")}, {"session", Kind::Str, true, Json()}}},
+         R"(新しいプロジェクトを作る。name は --root からの相対名（例 summer.genko）。spec_preset: commercial-b4 / a4-mono / webtoon。autonomy: gated（既定: 工程ごとに人間の承認）/ review_at_end（最後まで仕上げて人間に一括確認を頼む）。)",
+         {{"name", Kind::Str, false, std::nullopt}, {"title", Kind::Str, false, std::nullopt}, {"pages", Kind::Int, false, std::nullopt}, {"spec_preset", Kind::Str, false, Json("commercial-b4")}, {"autonomy", Kind::Str, true, Json()}, {"session", Kind::Str, true, Json()}}},
         {"status",
          R"(工程の様子（企画書・脚本の有無、ページごとのネームと承認、承認待ち）。)",
          {{"project", Kind::Str, false, std::nullopt}, {"session", Kind::Str, true, Json()}}},
@@ -95,7 +95,7 @@ const std::vector<ToolSpec>& table() {
         コマに 3D の人形（add_figure・add_head・add_hand）があれば files.figures（guides/figures.png: 黒地に人ごとの色の陰の人形。
         3D メッシュのポーズの制御画像）・files.regions（人ごとの領域）・files.image_order と request.control（px: 出力の大きさ）。
         同じ内容なら同じ id。)",
-         {{"project", Kind::Str, false, std::nullopt}, {"page", Kind::Int, true, Json()}, {"frame_id", Kind::Str, true, Json()}, {"character_id", Kind::Str, true, Json()}, {"location_id", Kind::Str, true, Json()}, {"purpose", Kind::Str, true, Json()}, {"mode", Kind::Str, false, Json("new")}, {"parent", Kind::Str, true, Json()}, {"tool", Kind::Str, true, Json()}, {"instruction", Kind::Str, true, Json()}, {"regions", Kind::List, true, Json()}, {"focus_character", Kind::Str, true, Json()}, {"session", Kind::Str, true, Json()}}},
+         {{"project", Kind::Str, false, std::nullopt}, {"page", Kind::Int, true, Json()}, {"frame_id", Kind::Str, true, Json()}, {"character_id", Kind::Str, true, Json()}, {"location_id", Kind::Str, true, Json()}, {"purpose", Kind::Str, true, Json()}, {"mode", Kind::Str, false, Json("new")}, {"parent", Kind::Str, true, Json()}, {"tool", Kind::Str, true, Json()}, {"instruction", Kind::Str, true, Json()}, {"regions", Kind::List, true, Json()}, {"focus_character", Kind::Str, true, Json()}, {"megapixels", Kind::Float, true, Json()}, {"session", Kind::Str, true, Json()}}},
         {"import_images",
          R"(生成した画像を依頼の候補として取り込む。images: [{file: "studio/inbox/<request_id>/a.png" か asset: "sha256:…",
         origin: {kind: "agent", tool_id, model, prompt（実際に使ったもの）, params, refs_used, note}}]。
@@ -112,20 +112,20 @@ const std::vector<ToolSpec>& table() {
          {{"project", Kind::Str, false, std::nullopt}, {"page", Kind::Int, false, std::nullopt}, {"frame_id", Kind::Str, false, std::nullopt}, {"reviews", Kind::ListDict, false, std::nullopt}, {"session", Kind::Str, true, Json()}}},
         {"adopt",
          R"(候補を採用してコマに置く（to: art / bg / draft。fit: cover / contain / stretch）。page・frame_id は省くと候補から引く。
-        art は本の解像度に足りなければ拡大して採用し直し（upscale: false で止める）、regions（顔・人物の位置）を渡せば報告まで
-        1 回で済む。場所の参照画像は location_id。作画の確定は人間の art 承認で行う。
+        art は本の解像度に足りなければ拡大して採用し直し（upscale: false で止める。method: genko / genko_manga など）、regions（顔・人物の位置、または "auto"）を渡せば報告まで
+        1 回で済む。above_frames: true・clip_to: "none" でコマ枠線の手前へブチ抜き配置。場所の参照画像は location_id。作画の確定は人間の art 承認で行う。
         to: draft も、エージェントはネームの承認の後（承認の前のネームのラフは、ネームのレイヤーに線で描く）。)",
-         {{"project", Kind::Str, false, std::nullopt}, {"candidate_id", Kind::Str, false, std::nullopt}, {"page", Kind::Int, true, Json()}, {"frame_id", Kind::Str, true, Json()}, {"to", Kind::Str, false, Json("art")}, {"fit", Kind::Str, true, Json()}, {"offset_mm", Kind::ListFloat, true, Json()}, {"scale", Kind::Float, true, Json()}, {"location_id", Kind::Str, true, Json()}, {"regions", Kind::ListDict, true, Json()}, {"upscale", Kind::Bool, false, Json(true)}, {"session", Kind::Str, true, Json()}}},
+         {{"project", Kind::Str, false, std::nullopt}, {"candidate_id", Kind::Str, false, std::nullopt}, {"page", Kind::Int, true, Json()}, {"frame_id", Kind::Str, true, Json()}, {"to", Kind::Str, false, Json("art")}, {"fit", Kind::Str, true, Json()}, {"offset_mm", Kind::ListFloat, true, Json()}, {"scale", Kind::Float, true, Json()}, {"location_id", Kind::Str, true, Json()}, {"regions", Kind::RegionsOrAuto, true, Json()}, {"upscale", Kind::Bool, false, Json(true)}, {"method", Kind::Str, false, Json("genko")}, {"above_frames", Kind::Bool, true, Json()}, {"clip_to", Kind::Str, true, Json()}, {"session", Kind::Str, true, Json()}}},
         {"request_fix",
          R"(修正のチケットを残す（自分で直す予定のメモ、または人間への相談）。)",
          {{"project", Kind::Str, false, std::nullopt}, {"page", Kind::Int, false, std::nullopt}, {"instruction", Kind::Str, false, std::nullopt}, {"frame_id", Kind::Str, true, Json()}, {"candidate_id", Kind::Str, true, Json()}, {"scope", Kind::Str, false, Json("frame")}, {"session", Kind::Str, true, Json()}}},
         {"report_regions",
          R"(採用した絵の顔と人物の位置を報告する（写植の顔よけに使う）。regions: [{kind: face|person, char?,
-        box01: [x, y, w, h]（採用した画像の中の 0..1）か rect_mm}]。人物のいない絵なら record_review kind=regions。)",
-         {{"project", Kind::Str, false, std::nullopt}, {"page", Kind::Int, false, std::nullopt}, {"frame_id", Kind::Str, false, std::nullopt}, {"regions", Kind::ListDict, false, std::nullopt}, {"session", Kind::Str, true, Json()}}},
+        box01: [x, y, w, h]（採用した画像の中の 0..1）か rect_mm}]、または "auto"（取り込み時の自動推定を使う）。人物のいない絵なら record_review kind=regions。)",
+         {{"project", Kind::Str, false, std::nullopt}, {"page", Kind::Int, false, std::nullopt}, {"frame_id", Kind::Str, false, std::nullopt}, {"regions", Kind::RegionsOrAuto, false, std::nullopt}, {"session", Kind::Str, true, Json()}}},
         {"finish_page",
-         R"(作画承認済みのページを仕上げる（顔にかかる台詞の移動、効果、finish へ）。commit=false で提案とプレビューだけ。)",
-         {{"project", Kind::Str, false, std::nullopt}, {"page", Kind::Int, false, std::nullopt}, {"commit", Kind::Bool, false, Json(false)}, {"session", Kind::Str, true, Json()}}},
+         R"(作画承認済みのページを仕上げる（顔にかかる台詞の移動、効果、finish へ）。move_misread=true で紛らわしい台詞を話者側へ自動移動、skip_art_fx=true で絵のあるコマへの漫符・雨スタンプの重ね描きを省く。commit=false で提案とプレビューだけ。)",
+         {{"project", Kind::Str, false, std::nullopt}, {"page", Kind::Int, false, std::nullopt}, {"commit", Kind::Bool, false, Json(false)}, {"move_misread", Kind::Bool, false, Json(false)}, {"skip_art_fx", Kind::Bool, false, Json(false)}, {"session", Kind::Str, true, Json()}}},
         {"preflight",
          R"(書き出しを止めている理由の一覧（承認、未採用のコマ、実効解像度、試験用の画像、来歴）。)",
          {{"project", Kind::Str, false, std::nullopt}, {"session", Kind::Str, true, Json()}}},
@@ -166,8 +166,8 @@ const std::vector<ToolSpec>& table() {
         40 秒で終わらないときは job を返す（export_status で結果を取る）。)",
          {{"project", Kind::Str, false, std::nullopt}, {"page", Kind::Int, false, std::nullopt}, {"frame_id", Kind::Str, false, std::nullopt}, {"candidate_id", Kind::Str, true, Json()}, {"scale", Kind::Float, true, Json()}, {"method", Kind::Str, false, Json("genko")}, {"session", Kind::Str, true, Json()}}},
         {"derive",
-         R"(Genko の決定的な処理で候補を作る。kind lineart: 候補（省略で採用中の絵）の線を抜き出した黒線の層。
-        adopt の to: "ink" で置くと、トーンにした絵の上にくっきりした線が乗る。params: {radius, threshold, min_px}。)",
+         R"(Genko の決定的な処理で候補を作る。kind lineart: 候補（省略で採用中の絵）の線を抜き出した黒線の層（adopt の to: "ink" で置くとくっきりした線が乗る）。
+        kind cutout: はみ出し（overflow）コマの前景人物を切り抜き、枠外を透過にしたブチ抜き用の候補を作る（adopt の above_frames: true, clip_to: "none" で枠線の上に置く）。)",
          {{"project", Kind::Str, false, std::nullopt}, {"page", Kind::Int, false, std::nullopt}, {"frame_id", Kind::Str, false, std::nullopt}, {"kind", Kind::Str, false, Json("lineart")}, {"candidate_id", Kind::Str, true, Json()}, {"params", Kind::Dict, true, Json()}, {"session", Kind::Str, true, Json()}}},
         {"import_name",
          R"(人間が描いたアタリ（スキャン画像）を取り込む。files は --root の中の画像（1 ページ 1 枚、start_page から）。
@@ -211,8 +211,8 @@ const std::vector<ToolSpec>& table() {
         reveal_beat_small（見せ場の beat のコマが小さい）、book_without_accent（本に斜めも断ち切りも無い）。)",
          {{"project", Kind::Str, false, std::nullopt},
           {"plan", Kind::Dict, false, std::nullopt,
-           R"({"description": "name_plan@1: {page, turn_role, template | tiers, panels, spread?, title?, tier_gap_mm?, col_gap_mm?, insets?}。tiers: [{h, gap_mm?, tilt_mm?, cols: [{slot, w, gap_mm?, tilt_mm?, rows?: [{slot, h, gap_mm?, tilt_mm?}]}]}]（段は上から、列は右から）。panels: [{slot, shot, angle, characters, lines, …, bleed?, slant?, border_mm?, overflow?}]。insets: [{slot, on, rect: [x, y, w, h]}]（基本枠の 0〜1）"})"},
-          {"commit", Kind::Bool, false, Json(false)}, {"replace", Kind::Bool, false, Json(false)}, {"session", Kind::Str, true, Json()}}},
+           R"({"description": "name_plan@1: {page, turn_role, template | tiers, panels, spread?, title?, tier_gap_mm?, col_gap_mm?, insets?}。tiers: [{h, gap_mm?, tilt_mm?, cols: [{slot, w, gap_mm?, tilt_mm?, rows?: [{slot, h, gap_mm?, tilt_mm?}]}]}]（段は上から、列は右から）。panels: [{slot, shot, angle, characters, lines, …, bleed?, slant?, border_mm?, overflow?, overflow_pad_mm?}]。insets: [{slot, on, rect: [x, y, w, h]}]（基本枠の 0〜1）"})"},
+          {"commit", Kind::Bool, false, Json(false)}, {"replace", Kind::Bool, false, Json(false)}, {"auto_rough", Kind::Bool, false, Json(false)}, {"session", Kind::Str, true, Json()}}},
         {"layout_ideas",
          R"(1 ページのコマ割りの案の束（既定 12 案）を出す。読むだけで、本は変えない。同じ引数と seed なら同じ束になる（seed を省くと新しい seed を返す）。
         panels でコマ数をちょうど（1〜8）、または min_panels・max_panels で範囲。段数は min_tiers・max_tiers（1〜6）。count は案の数（1〜48）。
@@ -277,12 +277,16 @@ const std::vector<ToolSpec>& table() {
           {"session", Kind::Str, true, Json()}}},
         {"take_panel_art",
          R"(コマ 1 つの絵を 1 回で入れる: 依頼（request_id）の画像を取り込み、採用し、原稿の解像度に足りなければ拡大して
-        採用し直し、regions があれば顔と人物の位置を報告する（report_regions と同じ形）。image は import_images の 1 件と
-        同じ {file（studio/inbox/ の中）か asset, origin}。止まったら stopped_at にどの段かが入る。候補の点検
-        （review_candidates）と人の承認は別に行う。upscale=false で拡大しない（dpi_before・dpi_wanted は返る）。
-        crop01 [x, y, 幅, 高さ]（絵の中の 0..1）で、取り込む前に切り抜く（画像ツールが残した白い余白など。regions の
-        box01 は切り抜いた後の絵の中）。拡大しても本の解像度に届かないときは警告 dpi_short。)",
-         {{"project", Kind::Str, false, std::nullopt}, {"request_id", Kind::Str, false, std::nullopt}, {"image", Kind::Dict, false, std::nullopt}, {"regions", Kind::ListDict, true, Json()}, {"upscale", Kind::Bool, false, Json(true)}, {"method", Kind::Str, false, Json("genko")}, {"crop01", Kind::ListFloat, true, Json()}, {"session", Kind::Str, true, Json()}}},
+        採用し直し、regions（リストまたは "auto"）があれば顔と人物の位置を報告する。image は import_images の 1 件と
+        同じ {file（studio/inbox/ の中）か asset, origin}。method は genko / genko_manga など。止まったら stopped_at にどの段かが入る。
+        crop01（[x, y, 幅, 高さ] または "auto"）で、取り込む前に切り抜く。above_frames: true・clip_to: "none" でコマ枠線の手前へブチ抜き配置。)",
+         {{"project", Kind::Str, false, std::nullopt}, {"request_id", Kind::Str, false, std::nullopt}, {"image", Kind::Dict, false, std::nullopt}, {"regions", Kind::RegionsOrAuto, true, Json()}, {"upscale", Kind::Bool, false, Json(true)}, {"method", Kind::Str, false, Json("genko")}, {"crop01", Kind::CropOrAuto, true, Json()}, {"above_frames", Kind::Bool, true, Json()}, {"clip_to", Kind::Str, true, Json()}, {"session", Kind::Str, true, Json()}}},
+        {"page_requests",
+         R"(1 ページ分の未採用コマの絵の依頼パックをまとめて作る。tool（例 google:nano-banana）や megapixels を渡せる。only_pending=true（既定）で採用済み・skip のコマを省く。)",
+         {{"project", Kind::Str, false, std::nullopt}, {"page", Kind::Int, false, std::nullopt}, {"mode", Kind::Str, false, Json("new")}, {"tool", Kind::Str, true, Json()}, {"megapixels", Kind::Float, true, Json()}, {"only_pending", Kind::Bool, false, Json(true)}, {"session", Kind::Str, true, Json()}}},
+        {"take_page_art",
+         R"(1 ページ分の生成画像をまとめて取り込み・採用・拡大・領域報告し、finish=true なら続けて finish_page まで行う。panels: [{request_id, image, regions?（"auto" 可）, crop01?（"auto" 可）, above_frames?, clip_to?}]。)",
+         {{"project", Kind::Str, false, std::nullopt}, {"page", Kind::Int, false, std::nullopt}, {"panels", Kind::ListDict, false, std::nullopt}, {"upscale", Kind::Bool, false, Json(true)}, {"method", Kind::Str, false, Json("genko")}, {"finish", Kind::Bool, false, Json(false)}, {"move_misread", Kind::Bool, false, Json(false)}, {"skip_art_fx", Kind::Bool, false, Json(false)}, {"session", Kind::Str, true, Json()}}},
         {"style_catalog",
          R"(マンガの絵柄カタログ（https://manga.akiba.tokyo.jp）を読む。引数なし: 1段目のジャンルの一覧。
         style_id: その絵柄（言葉 prompt_ja・白黒かカラーか・1 つ下の段の children）。id のほか、サイトのページの URL（人が共有したもの）でもよい。children から選んで下の段へたどる。
@@ -372,6 +376,12 @@ Json kind_schema(Kind kind) {
         case Kind::ListFloat: return array_of(Json::object({{"type", "number"}}));
         case Kind::ListStr: return array_of(Json::object({{"type", "string"}}));
         case Kind::ListDict: return array_of(Json::object({{"type", "object"}}));
+        case Kind::RegionsOrAuto:
+            return Json::object({{"anyOf", Json::array({array_of(Json::object({{"type", "object"}})),
+                                                        Json::object({{"enum", Json::array({"auto"})}, {"type", "string"}})})}});
+        case Kind::CropOrAuto:
+            return Json::object({{"anyOf", Json::array({array_of(Json::object({{"type", "number"}})),
+                                                        Json::object({{"enum", Json::array({"auto"})}, {"type", "string"}})})}});
     }
     return Json::object();
 }
@@ -735,6 +745,20 @@ void check_value(Kind kind, const Json& value, const std::string& loc, Json& out
         case Kind::ListFloat: list_of(Kind::Float); return;
         case Kind::ListStr: list_of(Kind::Str); return;
         case Kind::ListDict: list_of(Kind::Dict); return;
+        case Kind::RegionsOrAuto:
+            if (value.is_string() && value == Json("auto")) {
+                out = value;
+            } else {
+                list_of(Kind::Dict);
+            }
+            return;
+        case Kind::CropOrAuto:
+            if (value.is_string() && value == Json("auto")) {
+                out = value;
+            } else {
+                list_of(Kind::Float);
+            }
+            return;
     }
 }
 
@@ -861,10 +885,10 @@ bool read_only(std::string_view tool) {
 
 // NEXT_AFTER: writes whose reply carries the next work item.
 bool next_after(std::string_view tool) {
-    static constexpr std::array<std::string_view, 18> kNames{"create_project", "record_review", "set_bible", "set_script", "submit_name", "apply_ops",
-                                                             "import_images", "take_panel_art", "adopt", "review_candidates", "report_regions",
-                                                             "finish_page", "request_approval", "resolve_ticket", "record_chat_approval", "upscale",
-                                                             "import_name", "use_style"};
+    static constexpr std::array<std::string_view, 19> kNames{"create_project", "record_review", "set_bible", "set_script", "submit_name", "apply_ops",
+                                                             "import_images", "take_panel_art", "take_page_art", "adopt", "review_candidates",
+                                                             "report_regions", "finish_page", "request_approval", "resolve_ticket", "record_chat_approval",
+                                                             "upscale", "import_name", "use_style"};
     return std::find(kNames.begin(), kNames.end(), tool) != kNames.end();
 }
 
@@ -917,6 +941,7 @@ Call mapping(std::string_view tool, const Json& v) {
     if (tool == "projects") {
     } else if (tool == "create_project") {
         args({"name", "title", "pages", "spec_preset"});
+        if (!v.at("autonomy").is_null()) c.kwargs["autonomy"] = v.at("autonomy");
     } else if (tool == "status" || tool == "preflight" || tool == "undo" || tool == "review_page") {
         args({"project"});
     } else if (tool == "next") {
@@ -929,7 +954,9 @@ Call mapping(std::string_view tool, const Json& v) {
         args({"project", "path", "png_base64"});
     } else if (tool == "generation_request") {
         args({"project", "page", "frame_id", "character_id", "location_id", "purpose", "mode", "parent", "tool", "instruction", "regions",
-              "focus_character"});
+              "focus_character", "megapixels"});
+    } else if (tool == "page_requests") {
+        args({"project", "page", "mode", "tool", "megapixels", "only_pending"});
     } else if (tool == "import_images") {
         args({"project", "request_id", "images"});
     } else if (tool == "candidates") {
@@ -938,12 +965,15 @@ Call mapping(std::string_view tool, const Json& v) {
         args({"project", "page", "frame_id", "reviews"});
     } else if (tool == "adopt") {
         args({"project", "candidate_id", "page", "frame_id", "to", "fit", "offset_mm", "scale", "location_id", "regions", "upscale"});
+        c.kwargs["method"] = v.at("method");
+        if (!v.at("above_frames").is_null()) c.kwargs["above_frames"] = v.at("above_frames");
+        if (!v.at("clip_to").is_null()) c.kwargs["clip_to"] = v.at("clip_to");
     } else if (tool == "request_fix") {
         args({"project", "page", "instruction", "frame_id", "candidate_id", "scope"});
     } else if (tool == "report_regions") {
         args({"project", "page", "frame_id", "regions"});
     } else if (tool == "finish_page") {
-        args({"project", "page", "commit"});
+        args({"project", "page", "commit", "move_misread", "skip_art_fx"});
     } else if (tool == "export_proof") {
         args({"project", "format"});
         c.kwargs["background"] = true;
@@ -985,13 +1015,16 @@ Call mapping(std::string_view tool, const Json& v) {
         args({"project", "script", "commit"});
     } else if (tool == "submit_name") {
         args({"project", "plan", "commit", "replace"});
+        c.kwargs["auto_rough"] = v.at("auto_rough");
     } else if (tool == "layout_ideas") {
         args({"project", "page", "panels", "min_panels", "max_panels", "min_tiers", "max_tiers", "preset", "knobs", "seed", "count", "base",
               "base_page", "variation", "focus", "plan"});
     } else if (tool == "figure_poses") {
         args({"project", "category", "tags", "query", "contact", "support", "props", "limit", "offset", "random", "seed", "sheet", "views", "body"});
     } else if (tool == "take_panel_art") {
-        args({"project", "request_id", "image", "regions", "upscale", "method", "crop01"});
+        args({"project", "request_id", "image", "regions", "upscale", "method", "crop01", "above_frames", "clip_to"});
+    } else if (tool == "take_page_art") {
+        args({"project", "page", "panels", "upscale", "method", "finish", "move_misread", "skip_art_fx"});
     } else if (tool == "style_catalog") {
         args({"project", "style_id", "title"});
     } else if (tool == "use_style") {

@@ -66,9 +66,9 @@ constexpr std::string_view kAgentOps[] = {
 constexpr std::string_view kAgentTools[] = {
     "adopt", "analyze_name", "apply_ops", "ask_human", "candidates", "check", "derive", "export", "export_proof",
     "export_status", "figure_poses", "finish_page", "generation_request", "import_image", "import_images", "import_name", "inspect", "layout_ideas", "next",
-    "preflight", "proposals", "propose_lines", "record_chat_approval", "record_review", "render", "report_regions",
+    "page_requests", "preflight", "proposals", "propose_lines", "record_chat_approval", "record_review", "render", "report_regions",
     "request_approval", "request_fix", "resolve_ticket", "review_candidates", "review_page", "set_bible", "set_script",
-    "status", "style_catalog", "submit_name", "take_panel_art", "tickets", "undo", "upscale", "use_style"};
+    "status", "style_catalog", "submit_name", "take_page_art", "take_panel_art", "tickets", "undo", "upscale", "use_style"};
 
 const std::pair<std::string_view, core::PageSpec (*)()> kSpecPresets[] = {
     {"commercial-b4", &core::PageSpec::b4_comic},
@@ -207,8 +207,21 @@ ToolResult StudioService::create_project(const Json& a) {
     }
     const int count = static_cast<int>(pages.is_boolean() ? (pages.get<bool>() ? 1 : 0) : pages.get<std::int64_t>());
     const Json& title = a["title"];
+    const Json autonomy = a.contains("autonomy") ? a["autonomy"] : Json();
+    bool auto_end = false;
+    if (!autonomy.is_null() && !(autonomy.is_string() && autonomy.get<std::string>().empty()) && autonomy != Json("gated")) {
+        if (autonomy == Json("review_at_end")) {
+            auto_end = true;
+        } else {
+            return fail("autonomy は gated / review_at_end のどれか", "bad_autonomy", "/autonomy");
+        }
+    }
     core::Document doc = core::new_episode(title.is_string() ? title.get<std::string>() : py_str(title), core::Num(1), count, spec, *binding);
     doc.strict_gates = true;  // agent projects: printed layers change only after the name is approved
+    if (auto_end) {
+        if (!doc.studio.is_object()) doc.studio = Json::object();
+        doc.studio["policy"] = Json::object({{"autonomy", "review_at_end"}});
+    }
     core::fonts::make_new_book(doc);  // (源暎アンチック its usual face: 利用者の決定 2026-11-14)
     // (C++: written under the project lock, and only when no book is there by then)
     storage::ProjectLock lock(path, actor_);
@@ -223,7 +236,9 @@ ToolResult StudioService::create_project(const Json& a) {
     request.base_revision = 0;
     request.ops = Json::array();
     storage::Saver(lock).save(doc, request);
-    return ToolResult(true, Json::object({{"project", name}, {"pages", pages}}));
+    Json reply = Json::object({{"project", name}, {"pages", pages}});
+    if (auto_end) reply["autonomy"] = "review_at_end";
+    return ToolResult(true, std::move(reply));
 }
 
 // --- reading ------------------------------------------------------------------------------------------------------------

@@ -37,6 +37,7 @@ core::Json fill_nulls(const core::Json& data, const core::Json& schema);
 // border_mm, overflow, insets) where `given` did not have them, so a plan that does not write them is kept, hashed and
 // saved as before them.
 core::Json unfill_extensions(const core::Json& filled, const core::Json& given);
+core::Json unfill_bible_extensions(const core::Json& filled, const core::Json& given);
 
 // jsonschema_lite.validate: the findings, in Python's order and words.
 std::vector<Issue> validate(const core::Json& data, const core::Json& schema, const std::string& path = {});

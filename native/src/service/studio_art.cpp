@@ -11,6 +11,7 @@
 #include "core/base64.hpp"
 #include "core/command_bus.hpp"
 #include "core/error.hpp"
+#include "core/frames.hpp"
 #include "core/ops_util.hpp"
 #include "core/paths.hpp"
 #include "core/pyconv.hpp"
@@ -19,10 +20,13 @@
 #include "formats/pillow_save.hpp"
 #include "render/draw.hpp"
 #include "render/filters.hpp"
+#include "render/matting.hpp"
 #include "render/page.hpp"
 #include "render/placed.hpp"
 #include "render/png.hpp"
 #include "render/raster_ops.hpp"
+#include "render/segment/segment.hpp"
+#include "render/selection_ext.hpp"
 #include "render/text/fonts.hpp"
 #include "service/atari.hpp"
 #include "service/book.hpp"
@@ -64,7 +68,7 @@ constexpr std::string_view kRoughIsLines =
 
 // An agent (one who cannot approve) on a page of an agents' book whose name is not approved yet.
 bool before_the_name(const std::string& actor, const core::Document& doc, const core::Page& page) {
-    return !core::can_approve(actor) && core::gated(doc) && !page.name_ok;
+    return !core::can_approve(actor) && core::gated(doc) && !core::page_named_or_autonomy(doc, page);
 }
 
 const char* const kStandingNotes[] = {"composition と pose は構図の参考。線をなぞらせる必要はない", "画像に文字・フキダシ・効果音を描かせない。台詞は Genko が描く"};
@@ -151,8 +155,69 @@ std::pair<std::string, std::string> render_kind(const core::Document& doc, const
             image = figure_guide::place_regions(cast, view);
         }
         label = (regions ? "regions_" : "figures_") + frame.id;
+    } else if (core::py_equals(kind, Json("grid01"))) {
+        const Json cand_id = py_truthy(candidate_id) ? candidate_id : py_get(util::or_dict(py_get(panel, "adopted")), "art");
+        Json cand;
+        for (const Json& c : core::iterate(py_get(panel, "candidates", Json::array()))) {
+            if (core::py_equals(util::item(c, "id"), cand_id)) {
+                cand = c;
+                break;
+            }
+        }
+        if (cand.is_null()) throw core::ApplyError("候補 " + py_str(cand_id) + " はない");
+        const auto data = storage::AssetStore(project).get_bytes(py_str(util::item(cand, "asset")), ".png");
+        if (!data) throw core::ApplyError("候補 " + py_str(cand_id) + " の画像が assets/ に無い");
+        image = open_picture(*data).convert("RGB");
+        const std::int64_t asked_grid = core::to_int(max_px);
+        const int grid_edge = static_cast<int>(std::clamp<std::int64_t>(asked_grid, 64, 4096));
+        image.thumbnail(render::Size{grid_edge, grid_edge});
+        const int w = image.width();
+        const int h = image.height();
+        std::string px = image.tobytes();
+        const auto blend_px = [&](int x, int y, int r, int g, int b, float a) {
+            if (x < 0 || x >= w || y < 0 || y >= h) return;
+            const std::size_t idx = (static_cast<std::size_t>(y) * static_cast<std::size_t>(w) + static_cast<std::size_t>(x)) * 3;
+            px[idx] = static_cast<char>(static_cast<unsigned char>(std::clamp<int>(static_cast<int>(static_cast<unsigned char>(px[idx]) * (1.0f - a) + r * a), 0, 255)));
+            px[idx + 1] = static_cast<char>(static_cast<unsigned char>(std::clamp<int>(static_cast<int>(static_cast<unsigned char>(px[idx + 1]) * (1.0f - a) + g * a), 0, 255)));
+            px[idx + 2] = static_cast<char>(static_cast<unsigned char>(std::clamp<int>(static_cast<int>(static_cast<unsigned char>(px[idx + 2]) * (1.0f - a) + b * a), 0, 255)));
+        };
+        for (int step = 1; step < 20; ++step) {
+            const bool major = (step % 2) == 0;
+            const int gx = std::clamp(static_cast<int>(core::py_round_int(w * (step / 20.0))), 0, w - 1);
+            const int gy = std::clamp(static_cast<int>(core::py_round_int(h * (step / 20.0))), 0, h - 1);
+            for (int y = 0; y < h; ++y) {
+                if (major) {
+                    blend_px(gx + 1, y, 255, 255, 255, 0.65f);
+                    blend_px(gx, y, 225, 35, 70, 0.78f);
+                } else if ((y / 4) % 2 == 0) {
+                    blend_px(gx, y, 40, 140, 230, 0.45f);
+                }
+            }
+            for (int x = 0; x < w; ++x) {
+                if (major) {
+                    blend_px(x, gy + 1, 255, 255, 255, 0.65f);
+                    blend_px(x, gy, 225, 35, 70, 0.78f);
+                } else if ((x / 4) % 2 == 0) {
+                    blend_px(x, gy, 40, 140, 230, 0.45f);
+                }
+            }
+        }
+        image = render::Image::frombytes("RGB", render::Size{w, h}, px);
+        render::Draw draw(image);
+        render::TrueTypeFonts fonts;
+        const auto& font = fonts.load_default();
+        for (int tenth = 1; tenth <= 9; ++tenth) {
+            const std::string tag = "." + std::to_string(tenth);
+            const double gx = w * (tenth / 10.0);
+            const double gy = h * (tenth / 10.0);
+            draw.rectangle(render::BoxF{gx - 7, 1, gx + 9, 13}, render::Ink{255, 255, 255});
+            draw.text(render::PointD{gx - 6, 2}, render::text::u32(tag), font, render::Ink{200, 20, 50});
+            draw.rectangle(render::BoxF{1, gy - 6, 17, gy + 6}, render::Ink{255, 255, 255});
+            draw.text(render::PointD{2, gy - 5}, render::text::u32(tag), font, render::Ink{200, 20, 50});
+        }
+        label = "grid01_" + frame.id + "_" + py_str(cand_id);
     } else {
-        throw core::ApplyError("kind は compare / guide:composition / guide:pose / guide:keepout / guide:figures / guide:regions");
+        throw core::ApplyError("kind は compare / grid01 / guide:composition / guide:pose / guide:keepout / guide:figures / guide:regions");
     }
     // (thumbnail only shrinks: an edge past an int's range is the int's end — the same picture, not a size cut to its
     // low bits)
@@ -167,9 +232,11 @@ namespace {
 // _guide_sheet(pack): the request's guides side by side, long side 512 px.
 std::optional<std::string> guide_sheet(const genreq::Pack& pack) {
     // (in colour when the people's guides are there, SPEC FIGURE-03; else grey as before)
-    const bool colour = pack.files.count("guides/figures.png") != 0 || pack.files.count("guides/regions.png") != 0;
+    const bool colour = pack.files.count("guides/figures.png") != 0 || pack.files.count("guides/sketch2d.png") != 0 ||
+                        pack.files.count("guides/regions.png") != 0;
     std::vector<render::Image> images;
-    for (const char* name : {"guides/composition.png", "guides/pose.png", "guides/keepout.png", "guides/figures.png", "guides/regions.png"}) {
+    for (const char* name :
+         {"guides/composition.png", "guides/pose.png", "guides/keepout.png", "guides/figures.png", "guides/sketch2d.png", "guides/regions.png"}) {
         if (pack.files.count(name) != 0) images.push_back(open_picture(pack.files.at(name)).convert(colour ? "RGB" : "L"));
     }
     if (images.empty()) return std::nullopt;
@@ -397,11 +464,11 @@ ToolResult StudioService::generation_request(const Json& a) {
     if (core::is_one_of(purpose, {"panel_art", "draft"})) {
         const auto at = page_at(doc, page);
         if (!at) return fail(py_str(page) + " ページはない", "no_page", "/page");
-        if (purpose == "panel_art" && !doc.page(*at).name_ok) {
+        if (purpose == "panel_art" && !core::page_named_or_autonomy(doc, doc.page(*at))) {
             return fail(py_str(page) + " ページのネームが承認されていない（絵の依頼は承認後。" + std::string(kRoughIsLines) + "）", "name_not_approved",
                         "/page");
         }
-        if (purpose == "draft" && before_the_name(actor_, doc, doc.page(*at))) {
+        if (purpose == "draft" && !core::allow_draft_art(doc) && before_the_name(actor_, doc, doc.page(*at))) {
             return fail(py_str(page) + " ページのネームが承認されていない（承認の前のネームに画像の下描きは作らない。" + std::string(kRoughIsLines) + "）",
                         "name_not_approved", "/purpose");
         }
@@ -420,6 +487,7 @@ ToolResult StudioService::generation_request(const Json& a) {
         o.instruction = a["instruction"];
         o.regions = a["regions"];
         o.focus_character = a["focus_character"];
+        if (a.contains("megapixels")) o.megapixels = a["megapixels"];
         pack = genreq::build(doc, path, o);
     } catch (const genreq::RequestError& exc) {
         return fail(exc.what(), "bad_request", exc.path());
@@ -444,11 +512,84 @@ ToolResult StudioService::generation_request(const Json& a) {
     const auto sheet = guide_sheet(pack);
     std::vector<std::string> images;
     if (sheet) images.push_back(*sheet);
+    Json files_copy = files;
     return ToolResult(true, Json::object({{"request", told_once(path, pack.request)},
                                           {"dir", util::path_text(folder)},
                                           {"files", std::move(files)},
+                                          {"pack_files", std::move(files_copy)},
                                           {"inbox", util::path_text(path / "studio" / "inbox" / core::path_from_utf8(pack.id()))}}),
                       {}, std::move(images));
+}
+
+ToolResult StudioService::page_requests(const Json& a) {
+    const fs::path path = project_path(a["project"]);
+    const core::Document doc = load_episode(path);
+    const Json& page = a["page"];
+    const auto at = page_at(doc, page);
+    if (!at) return fail(py_str(page) + " ページはない", "no_page", "/page");
+    const core::Page& target = doc.page(*at);
+    if (!core::page_named_or_autonomy(doc, target)) {
+        return fail(py_str(page) + " ページのネームが承認されていない（絵の依頼は承認後。" + std::string(kRoughIsLines) + "）", "name_not_approved",
+                    "/page");
+    }
+    const bool only_pending = !a.contains("only_pending") || py_truthy(a["only_pending"]);
+    const Json mode = a.contains("mode") && py_truthy(a["mode"]) ? a["mode"] : Json("new");
+    const auto leaves = target.leaf_frames();
+    std::vector<genreq::Pack> packs;
+    Json entries = Json::array();
+    for (std::size_t idx = 0; idx < leaves.size(); ++idx) {
+        const core::Frame* f = leaves[idx];
+        const Json panel = f->panel && py_truthy(*f->panel) ? *f->panel : Json::object();
+        const Json status = py_get(panel, "status", Json("empty"));
+        if (status == Json("skip")) continue;
+        if (only_pending && mode == Json("new") && status == Json("adopted")) continue;
+        genreq::Pack pack;
+        try {
+            genreq::Options o;
+            o.purpose = "panel_art";
+            o.mode = mode;
+            o.page = page;
+            o.frame_id = f->id;
+            o.tool = a["tool"];
+            if (a.contains("megapixels")) o.megapixels = a["megapixels"];
+            const Json adopted = util::or_dict(py_get(panel, "adopted"));
+            if (mode != Json("new") && core::truthy_at(adopted, "art")) o.parent = adopted["art"];
+            pack = genreq::build(doc, path, o);
+        } catch (const genreq::RequestError& exc) {
+            return fail(exc.what(), "bad_request", exc.path());
+        }
+        const fs::path folder = genreq::write(pack, path);
+        Json files = Json::object();
+        for (const auto& [fname, data] : pack.files) {
+            (void)data;
+            files[fname] = util::path_text(folder / core::path_from_utf8(fname));
+        }
+        entries.push_back(Json::object({{"slot", static_cast<std::int64_t>(idx + 1)},
+                                        {"frame_id", f->id},
+                                        {"request_id", pack.id()},
+                                        {"request", told_once(path, pack.request)},
+                                        {"dir", util::path_text(folder)},
+                                        {"files", std::move(files)},
+                                        {"inbox", util::path_text(path / "studio" / "inbox" / core::path_from_utf8(pack.id()))}}));
+        packs.push_back(std::move(pack));
+    }
+    if (!packs.empty()) {
+        Session session(path, actor_);
+        const Json requests = core::py_or(py_get(session.doc().studio, "requests"), Json::object());
+        Json batch_ops = Json::array();
+        for (const genreq::Pack& pack : packs) {
+            const std::string id = pack.id();
+            const bool known = requests.is_object() && requests.contains(id);
+            if (!known || !core::py_equals(py_get(requests[id], "status"), Json("open"))) {
+                batch_ops.push_back(Json::object({{"op", "open_request"}, {"request", genreq::record(pack)}}));
+            }
+        }
+        if (!batch_ops.empty()) {
+            session.apply(batch_ops, actor_);
+            session.save(actor_);
+        }
+    }
+    return ToolResult(true, Json::object({{"page", page}, {"count", static_cast<std::int64_t>(entries.size())}, {"requests", std::move(entries)}}));
 }
 
 ToolResult StudioService::import_images(const Json& a) {
@@ -644,8 +785,8 @@ ToolResult StudioService::adopt(const Json& a) {
     }
     const Json& to = a["to"];
     Json op = Json::object({{"op", "adopt_candidate"}, {"page", page}, {"frame_id", frame_id}, {"candidate_id", candidate_id}, {"to", to}});
-    for (const char* key : {"fit", "offset_mm", "scale"}) {
-        if (!a[key].is_null()) op[key] = a[key];
+    for (const char* key : {"fit", "offset_mm", "scale", "above_frames", "clip_to"}) {
+        if (a.contains(key) && !a[key].is_null()) op[key] = a[key];
     }
     ToolResult result = ops(a["project"], Json::array({op}));
     if (!result.ok) return result;
@@ -784,7 +925,7 @@ ToolResult StudioService::take_panel_art(const Json& a) {
     if (core::py_equals(to, Json("draft"))) {  // (refused before anything is imported: the book stays as it was)
         const core::Document doc = load_episode(path);
         const auto at = page_at(doc, page);
-        if (at && before_the_name(actor_, doc, doc.page(*at))) {
+        if (at && !core::allow_draft_art(doc) && before_the_name(actor_, doc, doc.page(*at))) {
             return fail(py_str(page) + " ページのネームが承認されていない（承認の前のネーム・下描きに画像は置かない。" + std::string(kRoughIsLines) + "）",
                         "name_not_approved", "/request_id");
         }
@@ -797,19 +938,66 @@ ToolResult StudioService::take_panel_art(const Json& a) {
         return ToolResult(false, std::move(data), result.issues, result.images, result.files);
     };
     Json image = a["image"];
-    if (py_truthy(a["crop01"])) {
-        auto cut = crop_inbox(path, py_str(request_id), image, a["crop01"]);
+    Json resolved_crop = a["crop01"];
+    if (core::py_equals(resolved_crop, Json("auto"))) {
+        resolved_crop = Json();
+        std::string raw_pic;
+        try {
+            raw_pic = importer::read_source(path, image, 0);
+            const render::Size ps = render::picture_size(raw_pic);
+            const Json sz = util::or_dict(py_get(*request, "size"));
+            double target_aspect = 0.0;
+            if (core::truthy_at(sz, "frame_mm")) {
+                const auto wh = core::unpack_values(sz["frame_mm"], 2);
+                const double pad = core::to_float(core::py_or(py_get(sz, "pad_mm"), Json(0)));
+                target_aspect = (core::to_float(wh[0]) + 2 * pad) / std::max(1e-6, core::to_float(wh[1]) + 2 * pad);
+            } else if (core::truthy_at(sz, "suggested_px")) {
+                const auto wh = core::unpack_values(sz["suggested_px"], 2);
+                target_aspect = core::to_float(wh[0]) / std::max(1e-6, core::to_float(wh[1]));
+            }
+            if (ps.width > 0 && ps.height > 0 && target_aspect > 0.0) {
+                const double img_aspect = static_cast<double>(ps.width) / static_cast<double>(ps.height);
+                if (std::abs(std::log(img_aspect / target_aspect)) > 0.0198) {
+                    if (img_aspect > target_aspect) {
+                        const double w = target_aspect / img_aspect;
+                        resolved_crop = Json::array({core::py_round((1.0 - w) / 2.0, 4), 0.0, core::py_round(w, 4), 1.0});
+                    } else {
+                        const double h = img_aspect / target_aspect;
+                        resolved_crop = Json::array({0.0, core::py_round((1.0 - h) / 2.0, 4), 1.0, core::py_round(h, 4)});
+                    }
+                }
+            }
+        } catch (const importer::ImportError& exc) {
+            return stop("crop", fail(exc.what(), "import_failed", exc.path()));
+        } catch (const std::exception&) {
+        }
+        if (resolved_crop.is_null() && core::truthy_at(util::or_dict(py_get(*request, "size")), "suggested_crop01")) {
+            resolved_crop = (*request)["size"]["suggested_crop01"];
+        }
+    }
+    if (py_truthy(resolved_crop)) {
+        auto cut = crop_inbox(path, py_str(request_id), image, resolved_crop);
         if (auto* failed = std::get_if<ToolResult>(&cut)) return stop("crop", *failed);
         image = std::get<Json>(cut);
-        steps.push_back(Json::object({{"step", "crop"}, {"ok", true}, {"file", image["file"]}}));
+        steps.push_back(Json::object({{"step", "crop"}, {"ok", true}, {"file", image["file"]}, {"crop01", resolved_crop}}));
     }
     const ToolResult imported = invoke("import_images", Json::object({{"project", a["project"]}, {"request_id", request_id}, {"images", Json::array({image})},
                                                                       {"preview", false}}));
     if (!imported.ok) return stop("import", imported);
     const Json candidate = imported.data["candidates"][0];
     steps.push_back(Json::object({{"step", "import"}, {"ok", true}, {"candidate_id", candidate}}));
-    const ToolResult adopted = invoke("adopt", Json::object({{"project", a["project"]}, {"candidate_id", candidate}, {"page", page}, {"frame_id", frame_id},
-                                                             {"to", to}, {"regions", a["regions"]}, {"upscale", a["upscale"]}, {"method", a["method"]}}));
+    Json adopt_args = Json::object({{"project", a["project"]},
+                                    {"candidate_id", candidate},
+                                    {"page", page},
+                                    {"frame_id", frame_id},
+                                    {"to", to},
+                                    {"regions", a["regions"]},
+                                    {"upscale", a["upscale"]},
+                                    {"method", a["method"]}});
+    for (const char* key : {"above_frames", "clip_to"}) {
+        if (a.contains(key) && !a[key].is_null()) adopt_args[key] = a[key];
+    }
+    const ToolResult adopted = invoke("adopt", adopt_args);
     if (!adopted.ok) {
         const Json theirs = core::py_or(py_get(adopted.data, "steps"), Json::array({Json::object({{"step", "adopt"}, {"ok", false}})}));
         for (const Json& s : core::iterate(theirs)) steps.push_back(s);
@@ -825,6 +1013,76 @@ ToolResult StudioService::take_panel_art(const Json& a) {
     }
     data["note"] = "候補の点検（review_candidates）と人の承認は別。作画の承認の後に採用し直すと、承認は取り直しになる";
     return ToolResult(true, std::move(data), joined(imported.issues, adopted.issues), adopted.images, adopted.files);
+}
+
+ToolResult StudioService::take_page_art(const Json& a) {
+    const fs::path path = project_path(a["project"]);
+    const core::Document doc = load_episode(path);
+    const auto at = page_at(doc, a["page"]);
+    if (!at) return fail(py_str(a["page"]) + " ページはない", "no_page", "/page");
+    const std::vector<Json> panels = core::iterate(a["panels"]);
+    Json results = Json::array();
+    std::vector<Issue> all_issues;
+    std::vector<std::string> last_images;
+    std::vector<std::string> last_files;
+    std::int64_t adopted_count = 0;
+    for (std::size_t i = 0; i < panels.size(); ++i) {
+        const Json& entry = panels[i];
+        const std::string where = "/panels/" + std::to_string(i);
+        if (!entry.is_object() || !core::truthy_at(entry, "request_id") || !core::truthy_at(entry, "image")) {
+            return fail("コマごとの項目には依頼番号と画像が必要です", "bad_panel_entry", where);
+        }
+        Json sub = Json::object({{"project", a["project"]},
+                                 {"request_id", entry["request_id"]},
+                                 {"image", entry["image"]},
+                                 {"regions", py_get(entry, "regions")},
+                                 {"upscale", entry.contains("upscale") ? entry["upscale"] : a["upscale"]},
+                                 {"method", entry.contains("method") && py_truthy(entry["method"]) ? entry["method"] : a["method"]},
+                                 {"crop01", py_get(entry, "crop01")}});
+        for (const char* key : {"above_frames", "clip_to"}) {
+            if (entry.contains(key) && !entry[key].is_null()) sub[key] = entry[key];
+        }
+        ToolResult one = invoke("take_panel_art", sub);
+        all_issues.insert(all_issues.end(), one.issues.begin(), one.issues.end());
+        if (!one.ok) {
+            return ToolResult(false,
+                              Json::object({{"page", a["page"]},
+                                            {"adopted_count", adopted_count},
+                                            {"results", std::move(results)},
+                                            {"stopped_at_index", static_cast<std::int64_t>(i)},
+                                            {"stopped_request_id", entry["request_id"]},
+                                            {"stopped_at", py_get(one.data, "stopped_at", Json("panel"))}}),
+                              std::move(all_issues), std::move(one.images), std::move(one.files));
+        }
+        ++adopted_count;
+        results.push_back(Json::object({{"request_id", entry["request_id"]},
+                                        {"frame_id", py_get(one.data, "frame_id")},
+                                        {"candidate_id", py_get(one.data, "candidate_id")},
+                                        {"adopted", py_get(one.data, "adopted")},
+                                        {"upscaled", py_get(one.data, "upscaled", Json(false))},
+                                        {"steps", py_get(one.data, "steps")}}));
+        if (!one.images.empty()) last_images = std::move(one.images);
+        if (!one.files.empty()) last_files = std::move(one.files);
+    }
+    Json data = Json::object({{"page", a["page"]}, {"adopted_count", adopted_count}, {"results", std::move(results)}, {"finished", false}});
+    if (a.contains("finish") && py_truthy(a["finish"])) {
+        ToolResult fin = invoke("finish_page",
+                                Json::object({{"project", a["project"]},
+                                              {"page", a["page"]},
+                                              {"commit", true},
+                                              {"move_misread", a.contains("move_misread") && py_truthy(a["move_misread"])},
+                                              {"skip_art_fx", a.contains("skip_art_fx") && py_truthy(a["skip_art_fx"])}}));
+        all_issues.insert(all_issues.end(), fin.issues.begin(), fin.issues.end());
+        if (!fin.ok) {
+            data["stopped_at"] = "finish_page";
+            return ToolResult(false, std::move(data), std::move(all_issues), std::move(fin.images), std::move(fin.files));
+        }
+        data["finished"] = true;
+        data["finish_changes"] = py_get(fin.data, "changes");
+        if (!fin.images.empty()) last_images = std::move(fin.images);
+        if (!fin.files.empty()) last_files = std::move(fin.files);
+    }
+    return ToolResult(true, std::move(data), std::move(all_issues), std::move(last_images), std::move(last_files));
 }
 
 ToolResult StudioService::report_regions(const Json& a) {
@@ -843,7 +1101,41 @@ ToolResult StudioService::report_regions(const Json& a) {
         }
     }
     Json converted = Json::array();
-    const std::vector<Json> regions = core::iterate(core::py_or(a["regions"], Json::array()));
+    Json regions_input = a["regions"];
+    if (core::py_equals(regions_input, Json("auto"))) {
+        regions_input = Json::array();
+        try {
+            const Json wanted_frame(py_str(a["frame_id"]));
+            const core::Frame& frame = briefs::find_frame(target, wanted_frame);
+            const Json panel = frame.panel && py_truthy(*frame.panel) ? *frame.panel : Json::object();
+            const Json adopted_id = py_get(util::or_dict(py_get(panel, "adopted")), "art");
+            const std::vector<Json> cands = core::iterate(py_get(panel, "candidates", Json::array()));
+            const auto find_cand = [&cands](const Json& cid) -> const Json* {
+                for (const Json& c : cands) {
+                    if (core::py_equals(py_get(c, "id"), cid)) return &c;
+                }
+                return nullptr;
+            };
+            const Json* cur = find_cand(adopted_id);
+            for (int hop = 0; cur != nullptr && hop < 4; ++hop) {
+                const Json sr = py_get(util::or_dict(py_get(*cur, "metrics")), "suggested_regions");
+                if (sr.is_array() && !sr.empty()) {
+                    regions_input = sr;
+                    break;
+                }
+                cur = py_truthy(py_get(*cur, "parent")) ? find_cand(py_get(*cur, "parent")) : nullptr;
+            }
+            if (regions_input.empty()) {
+                const std::array<core::Num, 4> rect{frame.rect.x, frame.rect.y, frame.rect.width, frame.rect.height};
+                for (const Figure& f : service::figures(panel, rect)) {
+                    regions_input.push_back(Json::object({{"kind", "person"}, {"char", f.char_id}, {"rect_mm", box_json(f.body, 2)}, {"confidence", 0.5}}));
+                    regions_input.push_back(Json::object({{"kind", "face"}, {"char", f.char_id}, {"rect_mm", box_json(f.head, 2)}, {"confidence", 0.5}}));
+                }
+            }
+        } catch (const std::exception&) {
+        }
+    }
+    const std::vector<Json> regions = core::iterate(core::py_or(regions_input, Json::array()));
     for (std::size_t i = 0; i < regions.size(); ++i) {
         const Json& region = regions[i];
         const std::string where = "/regions/" + std::to_string(i);
@@ -891,8 +1183,13 @@ ToolResult StudioService::finish_page(const Json& a) {
     const core::Document doc = load_episode(path);
     const auto at = page_at(doc, a["page"]);
     if (!at) return fail(py_str(a["page"]) + " ページはない", "no_page", "/page");
-    if (!doc.page(*at).art_ok) return fail(py_str(a["page"]) + " ページの作画が承認されていない", "art_not_approved", "/page");
-    auto [plan_ops, notes] = finish::plan(doc, doc.page(*at));
+    if (!doc.page(*at).art_ok && !core::review_at_end(doc)) {
+        return fail(py_str(a["page"]) + " ページの作画が承認されていない", "art_not_approved", "/page");
+    }
+    finish::Options finish_opts;
+    finish_opts.move_misread = a.contains("move_misread") && py_truthy(a["move_misread"]);
+    finish_opts.skip_art_fx = a.contains("skip_art_fx") && py_truthy(a["skip_art_fx"]);
+    auto [plan_ops, notes] = finish::plan(doc, doc.page(*at), finish_opts);
     Work work{doc, Json::array()};
     try {
         work.apply(plan_ops, actor_);
@@ -905,7 +1202,7 @@ ToolResult StudioService::finish_page(const Json& a) {
         Session session(path, actor_);
         const auto found = page_at(session.doc(), a["page"]);  // (gone since it was read: Python's StopIteration)
         if (!found) return fail(py_str(a["page"]) + " ページはない", "no_page", "/page");
-        const auto again = finish::plan(session.doc(), session.doc().page(*found));
+        const auto again = finish::plan(session.doc(), session.doc().page(*found), finish_opts);
         session.apply(again.first, actor_);
         session.save(actor_);
         data["committed"] = true;
@@ -916,15 +1213,17 @@ ToolResult StudioService::finish_page(const Json& a) {
 
 ToolResult StudioService::derive(const Json& a) {
     const Json& kind = a["kind"];
-    if (!core::py_equals(kind, Json("lineart"))) return fail("kind は lineart だけ", "bad_kind", "/kind");
+    if (!core::is_one_of(kind, {"lineart", "cutout"})) return fail("kind は lineart / cutout のどれか", "bad_kind", "/kind");
     const fs::path path = project_path(a["project"]);
     const core::Document doc = load_episode(path);
     const auto at = page_at(doc, a["page"]);
     if (!at) return fail(py_str(a["page"]) + " ページはない", "no_page", "/page");
+    const core::Frame* target_frame = nullptr;
     Json panel;
     try {
         const Json wanted_frame(py_str(a["frame_id"]));
         const core::Frame& frame = briefs::find_frame(doc.page(*at), wanted_frame);
+        target_frame = &frame;
         panel = frame.panel && py_truthy(*frame.panel) ? *frame.panel : Json::object();
     } catch (const core::PyUncaught& e) {
         if (e.type() != "KeyError" && e.type() != "IndexError") throw;
@@ -943,6 +1242,270 @@ ToolResult StudioService::derive(const Json& a) {
     const auto data = store.get_bytes(py_str(util::item(source, "asset")), ".png");
     if (!data) return fail("候補 " + py_str(source_id) + " の画像が assets/ に無い", "asset_missing", "/candidate_id");
     const Json params = util::or_dict(a["params"]);
+
+    if (core::py_equals(kind, Json("cutout"))) {
+        const render::Image src_rgba = open_picture(*data).convert("RGBA");
+        const int w = src_rgba.width();
+        const int h = src_rgba.height();
+        const std::size_t sw = static_cast<std::size_t>(w);
+        const std::size_t sh = static_cast<std::size_t>(h);
+        const render::Image white = render::Image::create("RGBA", src_rgba.size(), render::Ink{255, 255, 255, 255});
+        const render::Image over_white = render::alpha_composite(white, src_rgba).convert("RGB");
+        const std::string rgb_raw = over_white.tobytes();
+        render::segment::RgbImage guide_rgb(sw, sh);
+        for (std::size_t i = 0; i < sw * sh; ++i) {
+            guide_rgb.px[i] = {static_cast<float>(static_cast<unsigned char>(rgb_raw[i * 3])) / 255.0f,
+                               static_cast<float>(static_cast<unsigned char>(rgb_raw[i * 3 + 1])) / 255.0f,
+                               static_cast<float>(static_cast<unsigned char>(rgb_raw[i * 3 + 2])) / 255.0f};
+        }
+        const render::segment::ImageSampler sampler(guide_rgb);
+        const render::segment::Rect canvas{0, 0, w, h};
+        std::optional<render::segment::Region> region;
+        if (core::truthy_at(params, "box01")) {
+            try {
+                const std::vector<double> b = core::unpack_floats(params["box01"], 4);
+                const render::segment::Rect seed{std::clamp(static_cast<int>(std::floor(b[0] * w)), 0, w),
+                                                 std::clamp(static_cast<int>(std::floor(b[1] * h)), 0, h),
+                                                 std::clamp(static_cast<int>(std::ceil((b[0] + b[2]) * w)), 0, w),
+                                                 std::clamp(static_cast<int>(std::ceil((b[1] + b[3]) * h)), 0, h)};
+                if (seed.width() >= 8 && seed.height() >= 8) {
+                    region = render::segment::object_select(sampler, canvas, seed, 110'000);
+                }
+            } catch (const std::exception&) {
+            }
+        }
+        if (!region || region->box.empty()) {
+            region = render::segment::select_subject(sampler, canvas);
+            if (region && !region->box.empty()) {
+                const render::Image rimg = render::selection_ext::region_image(*region, src_rgba.size());
+                std::size_t lit = 0;
+                for (unsigned char b : rimg.tobytes()) {
+                    if (b >= 128) ++lit;
+                }
+                // If whole-canvas saliency grabbed the white paper margin (>88% of all pixels), re-seed from the subject interior.
+                if (lit * 100 > sw * sh * 88) region.reset();
+            }
+        }
+        if (!region || region->box.empty()) {
+            const render::segment::Rect center{w / 5, h / 10, std::max(w / 5 + 1, w - w / 5), std::max(h / 10 + 1, h - 2)};
+            if (center.width() >= 8 && center.height() >= 8) region = render::segment::object_select(sampler, canvas, center, 64'000);
+        }
+        std::vector<float> matte(sw * sh, 0.0f);
+        if (region && !region->box.empty()) {
+            matte = render::selection_ext::from_l(render::selection_ext::region_image(*region, src_rgba.size()));
+            render::matting::RefineParams rp;
+            rp.radius = static_cast<float>(core::to_float(core::py_or(py_get(params, "radius"), Json(3.0))));
+            rp.smart_radius = true;
+            rp.feather = static_cast<float>(core::to_float(core::py_or(py_get(params, "feather"), Json(0.8))));
+            rp.contrast = 20.0f;
+            matte = render::matting::refine_buffer(&guide_rgb, matte, sw, sh, rp);
+        }
+        const std::string rgba_raw = src_rgba.tobytes();
+        std::vector<render::segment::Rgba> px_f(sw * sh);
+        for (std::size_t i = 0; i < sw * sh; ++i) {
+            px_f[i] = {static_cast<float>(static_cast<unsigned char>(rgba_raw[i * 4])) / 255.0f,
+                       static_cast<float>(static_cast<unsigned char>(rgba_raw[i * 4 + 1])) / 255.0f,
+                       static_cast<float>(static_cast<unsigned char>(rgba_raw[i * 4 + 2])) / 255.0f,
+                       static_cast<float>(static_cast<unsigned char>(rgba_raw[i * 4 + 3])) / 255.0f};
+        }
+        render::matting::decontaminate(px_f, sw, sh, matte, 3.0f, 70.0f);
+        const bool keep_frame = !params.contains("keep_frame") || py_truthy(params["keep_frame"]);
+        Json edges_used = Json();
+        bool touches_pad_edge = false;
+        if (target_frame != nullptr) {
+            const double pad_mm = core::to_float(py_get(util::or_dict(py_get(source, "mapping")), "pad_mm", Json(genreq::kPadMm)));
+            const double inset_mm = std::max(0.0, target_frame->border_mm + 0.6);
+            const double box_w = std::max(1e-3, target_frame->rect.width.value() + 2 * pad_mm);
+            const double box_h = std::max(1e-3, target_frame->rect.height.value() + 2 * pad_mm);
+            // Match adopt_candidate's default fit="cover" placement geometry in page mm (handles rectangular & slanted tilt_mm frames).
+            const double mm_per_px = std::max(box_w / std::max(1, w), box_h / std::max(1, h));
+            const double placed_w_mm = w * mm_per_px;
+            const double placed_h_mm = h * mm_per_px;
+            const double page_x0_mm = target_frame->rect.x.value() - pad_mm - (placed_w_mm - box_w) * 0.5;
+            const double page_y0_mm = target_frame->rect.y.value() - pad_mm - (placed_h_mm - box_h) * 0.5;
+
+            bool allow_top = true, allow_right = true, allow_bottom = true, allow_left = true;
+            const Json raw_edges = core::truthy_at(params, "breakout_edges") ? params["breakout_edges"] : py_get(panel, "breakout_edges");
+            if (raw_edges.is_array() && !raw_edges.empty()) {
+                allow_top = allow_right = allow_bottom = allow_left = false;
+                Json norm_edges = Json::array();
+                for (const Json& e : raw_edges) {
+                    const std::string side = py_str(e);
+                    if (side == "top") { allow_top = true; norm_edges.push_back("top"); }
+                    else if (side == "right") { allow_right = true; norm_edges.push_back("right"); }
+                    else if (side == "bottom") { allow_bottom = true; norm_edges.push_back("bottom"); }
+                    else if (side == "left") { allow_left = true; norm_edges.push_back("left"); }
+                }
+                edges_used = std::move(norm_edges);
+            }
+
+            // Analytical inward signed-distance half-planes for the edges of the panel, classified by actual inward unit normal
+            // (Sutherland-Hodgman slanted cuts rotate vertex order, so edge index 0 is not guaranteed to be the top edge!).
+            const std::vector<core::Point> corners = core::shape(*target_frame);
+            struct HalfPlane {
+                double ax, ay, nx, ny;  // unit inward normal (nx, ny) pointing toward centroid
+                int side;               // 0=top (ny>0), 1=right (nx<0), 2=bottom (ny<0), 3=left (nx>0)
+            };
+            std::vector<HalfPlane> planes;
+            if (corners.size() >= 3) {
+                const auto [cx_mm, cy_mm] = core::centroid(corners);
+                for (std::size_t ei = 0; ei < corners.size(); ++ei) {
+                    const core::Point& a_pt = corners[ei];
+                    const core::Point& b_pt = corners[(ei + 1) % corners.size()];
+                    const double ax = a_pt.x.value(), ay = a_pt.y.value();
+                    const double dx = b_pt.x.value() - ax, dy = b_pt.y.value() - ay;
+                    const double len = std::hypot(dx, dy);
+                    if (len < 1e-6) continue;
+                    double nx = -dy / len, ny = dx / len;
+                    if ((cx_mm - ax) * nx + (cy_mm - ay) * ny < 0.0) {
+                        nx = -nx;
+                        ny = -ny;
+                    }
+                    int side = 0;
+                    if (std::abs(ny) >= std::abs(nx)) {
+                        side = ny >= 0.0 ? 0 : 2;  // +y inward = top edge; -y inward = bottom edge
+                    } else {
+                        side = nx <= 0.0 ? 1 : 3;  // -x inward = right edge; +x inward = left edge
+                    }
+                    planes.push_back({ax, ay, nx, ny, side});
+                }
+            }
+            const auto signed_dists = [&](int px_x, int px_y, double& d_top, double& d_right, double& d_bottom, double& d_left, double& d_min) {
+                const double mx = page_x0_mm + (static_cast<double>(px_x) + 0.5) * mm_per_px;
+                const double my = page_y0_mm + (static_cast<double>(px_y) + 0.5) * mm_per_px;
+                if (planes.size() >= 3) {
+                    d_top = d_right = d_bottom = d_left = 1e9;
+                    d_min = 1e9;
+                    for (const HalfPlane& hp : planes) {
+                        const double d = (mx - hp.ax) * hp.nx + (my - hp.ay) * hp.ny;
+                        d_min = std::min(d_min, d);
+                        if (hp.side == 0) d_top = std::min(d_top, d);
+                        else if (hp.side == 1) d_right = std::min(d_right, d);
+                        else if (hp.side == 2) d_bottom = std::min(d_bottom, d);
+                        else d_left = std::min(d_left, d);
+                    }
+                } else {
+                    d_left = mx - target_frame->rect.x.value();
+                    d_right = (target_frame->rect.x.value() + target_frame->rect.width.value()) - mx;
+                    d_top = my - target_frame->rect.y.value();
+                    d_bottom = (target_frame->rect.y.value() + target_frame->rect.height.value()) - my;
+                    d_min = std::min({d_top, d_right, d_bottom, d_left});
+                }
+            };
+
+            // 1. Prune disconnected background noise islands in the gutter: any exterior foreground component (`matte >= 0.18`)
+            //    must be 8-connected to the panel interior (`d_min >= -0.3 mm`).
+            std::vector<std::uint8_t> connected(sw * sh, 0);
+            std::vector<std::size_t> bfs;
+            bfs.reserve(sw * sh / 2);
+            for (int y = 0; y < h; ++y) {
+                for (int x = 0; x < w; ++x) {
+                    double dt = 0, dr = 0, db = 0, dl = 0, dmin = 0;
+                    signed_dists(x, y, dt, dr, db, dl, dmin);
+                    const std::size_t idx = static_cast<std::size_t>(y) * sw + static_cast<std::size_t>(x);
+                    if (dmin >= -0.3 && matte[idx] >= 0.18f) {
+                        connected[idx] = 1;
+                        bfs.push_back(idx);
+                    }
+                }
+            }
+            std::size_t head = 0;
+            while (head < bfs.size()) {
+                const std::size_t cur = bfs[head++];
+                const int cy = static_cast<int>(cur / sw);
+                const int cx = static_cast<int>(cur % sw);
+                for (int dy = -1; dy <= 1; ++dy) {
+                    const int ny = cy + dy;
+                    if (ny < 0 || ny >= h) continue;
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        const int nx = cx + dx;
+                        if (nx < 0 || nx >= w) continue;
+                        const std::size_t nidx = static_cast<std::size_t>(ny) * sw + static_cast<std::size_t>(nx);
+                        if (connected[nidx] == 0 && matte[nidx] >= 0.12f) {
+                            connected[nidx] = 1;
+                            bfs.push_back(nidx);
+                        }
+                    }
+                }
+            }
+
+            // 2. Apply non-breakout edge clipping, disconnected exterior suppression, pad-edge cosine feathering, and keep_frame.
+            const int taper_px = std::clamp(std::min(w, h) / 48, 4, 14);
+            for (int y = 0; y < h; ++y) {
+                for (int x = 0; x < w; ++x) {
+                    const std::size_t idx = static_cast<std::size_t>(y) * sw + static_cast<std::size_t>(x);
+                    double dt = 0, dr = 0, db = 0, dl = 0, dmin = 0;
+                    signed_dists(x, y, dt, dr, db, dl, dmin);
+                    if (keep_frame && dmin >= inset_mm) {
+                        matte[idx] = 1.0f;
+                        continue;
+                    }
+                    if (dmin < 0.0) {
+                        if ((!allow_top && dt < 0.0) || (!allow_right && dr < 0.0) || (!allow_bottom && db < 0.0) || (!allow_left && dl < 0.0)) {
+                            matte[idx] = 0.0f;
+                            continue;
+                        }
+                        if (connected[idx] == 0) {
+                            matte[idx] = 0.0f;
+                            continue;
+                        }
+                        int border_dist = taper_px;
+                        if (allow_top && dt < 0.0) border_dist = std::min(border_dist, y);
+                        if (allow_bottom && db < 0.0) border_dist = std::min(border_dist, h - 1 - y);
+                        if (allow_left && dl < 0.0) border_dist = std::min(border_dist, x);
+                        if (allow_right && dr < 0.0) border_dist = std::min(border_dist, w - 1 - x);
+                        if (border_dist <= 1 && matte[idx] >= 0.5f) touches_pad_edge = true;
+                        if (border_dist < taper_px) {
+                            const float ramp = static_cast<float>(0.5 * (1.0 - std::cos(3.14159265358979323846 * std::max(0, border_dist) / taper_px)));
+                            matte[idx] *= ramp;
+                        }
+                    }
+                }
+            }
+        }
+        std::string out_raw(sw * sh * 4, '\0');
+        double fg_count = 0.0;
+        for (std::size_t i = 0; i < sw * sh; ++i) {
+            const float a_val = std::clamp(matte[i] * px_f[i][3], 0.0f, 1.0f);
+            if (a_val >= 0.5f) fg_count += 1.0;
+            out_raw[i * 4] = static_cast<char>(static_cast<unsigned char>(std::clamp(std::lround(px_f[i][0] * 255.0f), 0L, 255L)));
+            out_raw[i * 4 + 1] = static_cast<char>(static_cast<unsigned char>(std::clamp(std::lround(px_f[i][1] * 255.0f), 0L, 255L)));
+            out_raw[i * 4 + 2] = static_cast<char>(static_cast<unsigned char>(std::clamp(std::lround(px_f[i][2] * 255.0f), 0L, 255L)));
+            out_raw[i * 4 + 3] = static_cast<char>(static_cast<unsigned char>(std::clamp(std::lround(a_val * 255.0f), 0L, 255L)));
+        }
+        const render::Image cut_layer = render::Image::frombytes("RGBA", src_rgba.size(), out_raw);
+        Json settings = Json::object({{"keep_frame", keep_frame}, {"box01", py_get(params, "box01")}});
+        if (!edges_used.is_null()) settings["breakout_edges"] = edges_used;
+        const std::string ref = store.put_bytes(formats::png_bytes(cut_layer), ".png");
+        const std::string cand_id =
+            "cd_" + studio::content_hash(Json::object({{"derive", kind}, {"from", source["asset"]}, {"params", settings}})).substr(7, 10);
+        Json item = Json::object({{"id", cand_id},
+                                  {"asset", ref},
+                                  {"px", Json::array({cut_layer.width(), cut_layer.height()})},
+                                  {"mode", "derive"},
+                                  {"parent", source_id}});
+        if (core::truthy_at(source, "mapping")) item["mapping"] = source["mapping"];
+        item["origin"] = Json::object({{"kind", "genko"}, {"tool_id", "genko:cutout"}, {"params", settings}});
+        ToolResult result = ops(a["project"], Json::array({Json::object({{"op", "import_candidates"},
+                                                                         {"page", a["page"]},
+                                                                         {"frame_id", a["frame_id"]},
+                                                                         {"candidates", Json::array({item})}})}));
+        if (!result.ok) return result;
+        render::Image shown = render::Image::create("RGBA", cut_layer.size(), render::Ink{235, 235, 240, 255});
+        shown.alpha_composite(cut_layer);
+        render::Image shown_rgb = shown.convert("RGB");
+        shown_rgb.thumbnail(render::Size{512, 512});
+        const double fg_share = fg_count / std::max(1, cut_layer.width() * cut_layer.height());
+        Json out_data = Json::object({{"candidate", cand_id},
+                                      {"candidate_id", cand_id},
+                                      {"kind", kind},
+                                      {"parent", source_id},
+                                      {"fg_share", core::py_round(fg_share, 4)},
+                                      {"touches_pad_edge", touches_pad_edge},
+                                      {"adopt", Json::object({{"candidate_id", cand_id}, {"to", "art"}, {"above_frames", true}, {"clip_to", "none"}})}});
+        if (!edges_used.is_null()) out_data["breakout_edges"] = std::move(edges_used);
+        return ToolResult(true, std::move(out_data), {}, {png(shown_rgb)});
+    }
     const Json settings = render::filters::line_settings(params);
     const render::Image layer = render::filters::extract_lines(open_picture(*data), params);
     const std::string ref = store.put_bytes(formats::png_bytes(layer), ".png");
@@ -998,7 +1561,9 @@ ToolResult StudioService::upscale(const Json& a) {
     if (source.is_null()) return fail("元の候補が無い（candidate_id を渡すか、先に採用する）", "no_candidate", "/candidate_id");
     const Json& method = a["method"];
     core::require_hashable(method);
-    if (!core::py_equals(method, Json(upscale::kBuiltin)) && !(method.is_string() && upscale::registered().contains(method.get<std::string>()))) {
+    if (!core::py_equals(method, Json(upscale::kBuiltin)) && !core::py_equals(method, Json(upscale::kManga)) &&
+        !(method.is_string() && (upscale::registered().contains(method.get<std::string>()) ||
+                                 upscale::detected().contains(method.get<std::string>())))) {
         std::string names;
         for (const Json& u : upscale::available()) names += (names.empty() ? "" : ", ") + py_str(u["name"]);
         return fail("高解像度化の道具 " + py_str(method) + " は無い（使えるもの: " + names + "。道具の登録は人が genko studio upscaler add で行う）", "no_upscaler",

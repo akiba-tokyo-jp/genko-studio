@@ -23,7 +23,7 @@ using core::Json;
 // The server's instructions (MCPServer(instructions=…)).
 std::string_view instructions();
 
-enum class Kind { Str, Int, Float, Bool, Dict, List, ListInt, ListFloat, ListStr, ListDict };
+enum class Kind { Str, Int, Float, Bool, Dict, List, ListInt, ListFloat, ListStr, ListDict, RegionsOrAuto, CropOrAuto };
 
 struct ToolParam {
     std::string_view name;
