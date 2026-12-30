@@ -57,16 +57,25 @@ Json angles() { return enumeration({"eye", "high", "low", "bird", "worm", "dutch
 Json positions() { return enumeration({"left", "left_third", "center", "right_third", "right"}); }
 Json facings() { return enumeration({"left", "right", "front", "back"}); }
 Json balloons() {
-    // (fukidashi@1, SPEC BALLOON-01: capsule — one tall column — and polygon — a machine's voice — with Python's kinds)
-    return enumeration({"speech", "rounded", "thought", "shout", "whisper", "electric", "narration", "sfx", "aside", "dotted_box",
-                        "tone_box", "fancy_box", "capsule", "polygon"});
+    // (fukidashi@1 + fukidashi@2 + Studio P1 unlock: every balloon shape core ops_lines supports, plus aside)
+    return enumeration({"speech",     "rounded",  "box",       "cloud",   "thought", "shout",   "electric", "flash",
+                        "whisper",    "narration","sfx",       "aside",   "none",    "dotted_box", "tone_box", "fancy_box",
+                        "capsule",    "polygon",  "heart",     "star",    "flower",  "diamond"});
 }
+Json cardinal_dirs() { return enumeration({"north", "east", "south", "west"}); }
+Json border_styles() { return enumeration({"solid", "hand_pen", "maru_pen", "rough", "double", "dashed", "dotted"}); }
+Json tail_kinds_schema() { return enumeration({"wedge", "straight", "zigzag", "fade", "bubbles", "inward"}); }
 Json beat_kinds() { return enumeration({"action", "dialogue", "monologue", "narration", "sfx"}); }
 
-// LOOK: the look of one kind of text (plus optional organic G-pen balloon outline controls)
+// LOOK: the look of one kind of text (plus optional organic G-pen balloon outline controls & P1 auto-typesetting toggles)
 Json look() {
     return more(obj({{"font", nullable(kStr)}, {"scale", nullable(kNum)}, {"weight", nullable(enumeration({"normal", "bold", "heavy"}))}}),
-                {{"pen_swell", nullable(kNum)}, {"pen_taper", nullable(kNum)}, {"pen_strokes", nullable(kInt)}, {"pen_angle", nullable(kNum)}});
+                {{"pen_swell", nullable(kNum)},
+                 {"pen_taper", nullable(kNum)},
+                 {"pen_strokes", nullable(kInt)},
+                 {"pen_angle", nullable(kNum)},
+                 {"auto_tcy", nullable(kBool)},
+                 {"diamond_breaks", nullable(kBool)}});
 }
 
 Json bible_v1() {
@@ -89,14 +98,22 @@ Json bible_v1() {
     });
     Props lettering;
     for (const char* kind : {"speech", "thought", "shout", "whisper", "narration", "sfx", "title", "aside"}) lettering.emplace_back(kind, nullable(look()));
+    const Json spatial = obj({{"north", nullable(kStr)},
+                              {"east", nullable(kStr)},
+                              {"south", nullable(kStr)},
+                              {"west", nullable(kStr)},
+                              {"furniture_facing", nullable(cardinal_dirs())}});
     return more(obj({{"title", kStr},
                      {"logline", kStr},
                      {"plot", kStr},
                      {"themes", arr(kStr)},
                      {"characters", arr(character)},
-                     {"locations", arr(obj({{"id", kStr}, {"name", kStr}, {"desc", kStr}, {"times", arr(kStr)}}))},
+                     {"locations", arr(more(obj({{"id", kStr}, {"name", kStr}, {"desc", kStr}, {"times", arr(kStr)}}),
+                                            {{"spatial", nullable(spatial)}}))},
                      {"style", more(obj({{"notes", arr(kStr)}}),
-                                    {{"allow_border_overlap", nullable(kBool)}, {"finish", nullable(Json::object({{"type", "object"}}))}})},
+                                    {{"allow_border_overlap", nullable(kBool)},
+                                     {"finish", nullable(Json::object({{"type", "object"}}))},
+                                     {"border_style", nullable(border_styles())}})},
                      {"constraints", arr(kStr)}}),
                 {{"author", nullable(kStr)},
                  {"lettering", nullable(obj(lettering))},
@@ -118,6 +135,15 @@ Json script_v1() {
 }
 
 Json name_plan_v1() {
+    const Json fill_tone = obj({{"density", kNum},
+                                {"lpi", nullable(kNum)},
+                                {"angle", nullable(kNum)},
+                                {"pattern", nullable(enumeration({"dot", "line"}))},
+                                {"to", nullable(kNum)},
+                                {"dir", nullable(kNum)},
+                                {"radial", nullable(kBool)},
+                                {"inset_mm", nullable(kNum)}});
+    const Json prop_state = obj({{"id", kStr}, {"count", nullable(kInt)}, {"state", nullable(kStr)}});
     const Json panel = more(obj({{"slot", kStr},
                                  {"shot", shots()},
                                  {"angle", angles()},
@@ -140,7 +166,22 @@ Json name_plan_v1() {
                                                     {{"rotate_deg", nullable(kNum)},
                                                      {"arc", nullable(kNum)},
                                                      {"scale", nullable(kNum)},
-                                                     {"outline_mm", nullable(kNum)}}))}}),
+                                                     {"outline_mm", nullable(kNum)},
+                                                     {"group", nullable(kStr)},
+                                                     {"ruby_runs", nullable(arr(arr(kStr)))},
+                                                     {"emphasis_runs", nullable(arr(kStr))},
+                                                     {"style_runs", nullable(Json::object({{"type", "array"}}))},
+                                                     {"tcy", nullable(kBool)},
+                                                     {"auto_tcy", nullable(kBool)},
+                                                     {"diamond_breaks", nullable(kBool)},
+                                                     {"double", nullable(kBool)},
+                                                     {"wave_mm", nullable(kNum)},
+                                                     {"drip_mm", nullable(kNum)},
+                                                     {"border_mm", nullable(kNum)},
+                                                     {"fill_tone", nullable(fill_tone)},
+                                                     {"pinned", nullable(kBool)},
+                                                     {"tail_to", nullable(arr(kNum))},
+                                                     {"tail_kind", nullable(tail_kinds_schema())}}))}}),
                             {{"props", nullable(arr(kStr))},
                              {"bleed", nullable(kBool)},
                              {"slant", nullable(kNum)},
@@ -150,7 +191,11 @@ Json name_plan_v1() {
                              {"overflow", nullable(kBool)},
                              {"overflow_pad_mm", nullable(kNum)},
                              {"breakout_edges", nullable(arr(enumeration({"top", "bottom", "left", "right"})))},
-                             {"allow_border_overlap", nullable(kBool)}});
+                             {"allow_border_overlap", nullable(kBool)},
+                             // P2: spatial camera direction, prop count/state continuity, and hand-pen panel borders
+                             {"camera_facing", nullable(cardinal_dirs())},
+                             {"props_state", nullable(arr(prop_state))},
+                             {"border_style", nullable(border_styles())}});
     // komawari@1 (K1): each tier, column and row may set the border after it — its gap (gap_mm) and its slant (tilt_mm)
     const Props border = {{"gap_mm", nullable(kNum)}, {"tilt_mm", nullable(kNum)}};
     const Json row = more(obj({{"slot", kStr}, {"h", kNum}}), border);
@@ -168,14 +213,23 @@ Json name_plan_v1() {
 }
 
 const std::vector<std::string>& name_plan_extensions() {
-    static const std::vector<std::string> keys = {"gap_mm",       "tilt_mm",       "border_mm",        "overflow",
-                                                  "insets",       "overflow_pad_mm", "breakout_edges", "allow_border_overlap",
-                                                  "rotate_deg",   "arc",           "scale",            "outline_mm"};
+    static const std::vector<std::string> keys = {
+        "gap_mm",         "tilt_mm",        "border_mm",     "overflow",       "insets",        "overflow_pad_mm",
+        "breakout_edges", "allow_border_overlap",            "rotate_deg",     "arc",           "scale",
+        "outline_mm",     "group",          "ruby_runs",     "emphasis_runs",  "style_runs",    "tcy",
+        "auto_tcy",       "diamond_breaks", "double",        "wave_mm",        "drip_mm",       "fill_tone",
+        "lpi",            "angle",          "pattern",       "to",             "dir",           "radial",
+        "inset_mm",       "pinned",         "tail_to",       "tail_kind",      "camera_facing", "props_state",
+        "count",          "state",          "border_style"};
     return keys;
 }
 
 const std::vector<std::string>& bible_extensions() {
-    static const std::vector<std::string> keys = {"pen_swell", "pen_taper", "pen_strokes", "pen_angle", "allow_border_overlap", "finish"};
+    static const std::vector<std::string> keys = {"pen_swell",            "pen_taper",      "pen_strokes",
+                                                  "pen_angle",            "auto_tcy",       "diamond_breaks",
+                                                  "allow_border_overlap", "finish",         "border_style",
+                                                  "spatial",              "north",          "east",
+                                                  "south",                "west",           "furniture_facing"};
     return keys;
 }
 

@@ -171,7 +171,8 @@ std::vector<Command> commands() {
     out.push_back({"adopt-drafts", {pos("project")}});
     out.push_back({"chat-approval", {pos("project"), pos("state", '1', Json(), {"on", "off"}), as_actor()}});
     out.push_back({"export", {pos("project"), opt("--format", "png", Type::Str, {"png", "pdf", "tiff", "webtoon", "sns"}), opt("--out", Json(), Type::Str, {}, true),
-                              opt("--dpi", Json(), Type::Int), flag("--allow-fixture"), flag("--force"),
+                              opt("--dpi", Json(), Type::Int), opt("--pages", ""), opt("--area", "bleed", Type::Str, {"paper", "bleed", "trim"}),
+                              flag("--spreads"), opt("--long-edge", 2048, Type::Int), flag("--png"), flag("--allow-fixture"), flag("--force"),
                               opt("--color", "auto", Type::Str, {"auto", "gray", "bitonal", "rgb", "cmyk"}), opt("--icc"), as_actor()}});
     out.push_back({"upscaler", {pos("action", '1', Json(), {"list", "add", "remove"}), pos("name", '?'), opt("--command", Json(), Type::Str, {}, false, "command_line"),
                                 opt("--scales", ""), opt("--label", "")}});
@@ -628,8 +629,15 @@ int run(const std::string& cmd, const Json& ns, bool ascii) {
         options.dpi = ns["dpi"];
         options.allow_fixture = core::py_truthy(ns["allow_fixture"]);
         options.force = core::py_truthy(ns["force"]);
+        options.area = ns["area"].get<std::string>();
+        options.spreads = core::py_truthy(ns["spreads"]);
+        options.long_edge = static_cast<int>(ns["long_edge"].get<std::int64_t>());
+        if (core::py_truthy(ns["png"])) options.jpeg = false;
         options.color = ns["color"].get<std::string>();
         if (ns["icc"].is_string()) options.icc = ns["icc"].get<std::string>();
+        if (core::py_truthy(ns["pages"])) {
+            for (const Json& p : pages_of(ns["pages"].get<std::string>())) options.pages.push_back(core::to_int(p));
+        }
         return print_reply(HumanService(path, actor_or_default(ns)).export_book(ns["format"].get<std::string>(), pure_path(ns["out"].get<std::string>()), options),
                            ascii);
     }

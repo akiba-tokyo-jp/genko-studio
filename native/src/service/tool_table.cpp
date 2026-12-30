@@ -47,8 +47,12 @@ const std::vector<Tool>& tools() {
                       optional("autonomy", none)},
                      &StudioService::create_project});
         t.push_back({"status", {required("project")}, &StudioService::status});
-        t.push_back({"style_catalog", {optional("project", none), optional("style_id", none), optional("title", none)}, &StudioService::style_catalog});
-        t.push_back({"use_style", {required("project"), required("style_id"), optional("commit", false)}, &StudioService::use_style});
+        t.push_back({"style_catalog",
+                     {optional("project", none), optional("style_id", none), optional("title", none), optional("model", none)},
+                     &StudioService::style_catalog});
+        t.push_back({"use_style",
+                     {required("project"), required("style_id"), optional("commit", false), optional("model", none)},
+                     &StudioService::use_style});
         t.push_back({"next", {required("project"), optional("limit", 5), optional("claim", false)}, &StudioService::next});
         t.push_back({"inspect",
                      {required("project"), required("target"), optional("page", none), optional("frame_id", none), optional("op", none),
@@ -84,11 +88,12 @@ const std::vector<Tool>& tools() {
                      &StudioService::adopt});
         t.push_back({"take_panel_art",
                      {required("project"), required("request_id"), required("image"), optional("regions", none), optional("upscale", true),
-                      optional("method", "genko"), optional("crop01", none), optional("above_frames", none), optional("clip_to", none)},
+                      optional("method", "genko"), optional("crop01", none), optional("above_frames", none), optional("clip_to", none),
+                      optional("trim_safe", none)},
                      &StudioService::take_panel_art});
         t.push_back({"take_page_art",
                      {required("project"), required("page"), required("panels"), optional("upscale", true), optional("method", "genko"),
-                      optional("finish", false), optional("move_misread", false), optional("skip_art_fx", false)},
+                      optional("finish", false), optional("move_misread", false), optional("skip_art_fx", false), optional("trim_safe", none)},
                      &StudioService::take_page_art});
         t.push_back({"report_regions", {required("project"), required("page"), required("frame_id"), required("regions")},
                      &StudioService::report_regions});

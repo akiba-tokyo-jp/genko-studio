@@ -252,6 +252,10 @@ std::pair<Json, Json> plan(const core::Document& doc, const core::Page& page, Op
             for (std::size_t li = 0; li < in_frame.size(); ++li) {
                 const core::StoryLine* line = in_frame[li];
                 const Box box = current_boxes[li];
+                if (line->style.is_object() && py_truthy(py_get(line->style, "pinned"))) {
+                    placed.push_back(box);
+                    continue;
+                }
                 std::vector<Box> others;
                 others.reserve(in_frame.size());
                 for (std::size_t oi = 0; oi < in_frame.size(); ++oi) {

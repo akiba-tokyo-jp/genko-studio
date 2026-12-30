@@ -491,6 +491,14 @@ Json merge_style(const Json& current, const Json& change, const PictureCheck& ch
             out[key] = value;
             continue;
         }
+        if (key == "pinned") {  // (P1: lock a balloon's coordinates/tail against finish_page auto-relocation)
+            if (value.is_null() || value == Json("") || !py_truthy(value)) {
+                out.erase(key);
+            } else {
+                out[key] = true;
+            }
+            continue;
+        }
         const auto* spec = std::find_if(std::begin(kStyleKeys), std::end(kStyleKeys), [&](const StyleKey& k) { return k.name == key; });
         if (spec == std::end(kStyleKeys)) unknown_style_key(key);
         if (value.is_null() || value == Json("")) {
@@ -914,11 +922,33 @@ void add_line(OpContext& c, const PictureCheck& check) {
     if (truthy_at(op, "style_runs")) line.style_runs = style_runs(op["style_runs"]);
     if (truthy_at(op, "path")) set_path(line, op["path"]);
     if (truthy_at(op, "style")) line.style = merge_style(Json::object(), op["style"], check);
+    if (has(op, "pinned")) {
+        if (!line.style.is_object()) line.style = Json::object();
+        if (py_truthy(op["pinned"])) {
+            line.style["pinned"] = true;
+        } else {
+            line.style.erase("pinned");
+        }
+    }
     if (truthy_at(op, "tails")) {
         line.tails = parse_tails(op["tails"]);
         line.tail = tail_point(line.tails.front()["to"]);
     }
     line.balloon = balloon_kind(Json(line.balloon));
+    if (truthy_at(op, "auto_fit") && !(line.path && !line.path->empty())) {
+        const auto [fit_w, fit_h] = auto_fit_balloon_size(line);
+        if (has(op, "w_mm") || has(op, "h_mm")) {
+            const double cx = line.x_mm.value() + line.w_mm.value() / 2.0;
+            const double cy = line.y_mm.value() + line.h_mm.value() / 2.0;
+            line.w_mm = Num(fit_w);
+            line.h_mm = Num(fit_h);
+            line.x_mm = Num(py_round(cx - fit_w / 2.0, 2));
+            line.y_mm = Num(py_round(cy - fit_h / 2.0, 2));
+        } else {
+            line.w_mm = Num(fit_w);
+            line.h_mm = Num(fit_h);
+        }
+    }
     if (has(op, "ruby_spans")) given_spans(line, op);
     ruby::settle(doc, line);
     if (has(op, "native_type")) given_native_type(doc, line, op["native_type"]);  // (type@1, PC5 G-0)
@@ -958,7 +988,18 @@ void edit_line(OpContext& c, const PictureCheck& check) {
     const std::vector<Json> runs = line.ruby_runs;
     const bool by_place = line.ruby_spans.has_value();
     const std::int64_t reviewed = ruby::review_count(line);
+    const std::array<double, 4> was_box{line.x_mm.value(), line.y_mm.value(),
+                                        line.w_mm.truthy() ? line.w_mm.value() : 40.0,
+                                        line.h_mm.truthy() ? line.h_mm.value() : 20.0};
     if (has(op, "style")) line.style = merge_style(line.style, op["style"], check);
+    if (has(op, "pinned")) {
+        if (!line.style.is_object()) line.style = Json::object();
+        if (py_truthy(op["pinned"])) {
+            line.style["pinned"] = true;
+        } else {
+            line.style.erase("pinned");
+        }
+    }
     if (has(op, "tails")) {
         line.tails = parse_tails(op["tails"]);
         line.tail = line.tails.empty() ? std::nullopt : std::optional<Point>(tail_point(line.tails.front()["to"]));
@@ -1012,6 +1053,22 @@ void edit_line(OpContext& c, const PictureCheck& check) {
         Json report = c.report ? *c.report : Json::object();
         report["type_removed"] = type_removed;
         c.report = std::move(report);
+    }
+    if (truthy_at(op, "auto_fit") && !(line.path && !line.path->empty())) {
+        const auto [fit_w, fit_h] = auto_fit_balloon_size(line);
+        const double cx = was_box[0] + was_box[2] / 2.0;
+        const double cy = was_box[1] + was_box[3] / 2.0;
+        const double new_x = py_round(cx - fit_w / 2.0, 2);
+        const double new_y = py_round(cy - fit_h / 2.0, 2);
+        type_text::move_anchor(line, new_x - was_box[0], new_y - was_box[1]);
+        line.x_mm = Num(new_x);
+        line.y_mm = Num(new_y);
+        line.w_mm = Num(fit_w);
+        line.h_mm = Num(fit_h);
+        if (!has(op, "tails")) {
+            inward_tails_with_box(line, was_box);
+            tails_outside(line);
+        }
     }
     require_kept(line, get(op, "frame_id"));
 }
@@ -1068,7 +1125,31 @@ void move_line(OpContext& c) {
         line.tail = line.tails.empty() ? std::nullopt : std::optional<Point>(tail_point(line.tails.front()["to"]));
     }
     if (has(op, "balloon")) line.balloon = balloon_kind(op["balloon"]);
-    const bool moved = has(op, "x_mm") || has(op, "y_mm") || has(op, "w_mm") || has(op, "h_mm");
+    if (has(op, "pinned")) {
+        if (!line.style.is_object()) line.style = Json::object();
+        if (py_truthy(op["pinned"])) {
+            line.style["pinned"] = true;
+        } else {
+            line.style.erase("pinned");
+        }
+    }
+    bool auto_fitted = false;
+    if (truthy_at(op, "auto_fit") && !(line.path && !line.path->empty())) {
+        const auto [fit_w, fit_h] = auto_fit_balloon_size(line);
+        if (!has(op, "x_mm") && !has(op, "y_mm")) {
+            const double cx = was_box[0] + was_box[2] / 2.0;
+            const double cy = was_box[1] + was_box[3] / 2.0;
+            const double new_x = py_round(cx - fit_w / 2.0, 2);
+            const double new_y = py_round(cy - fit_h / 2.0, 2);
+            type_text::move_anchor(line, new_x - line.x_mm.value(), new_y - line.y_mm.value());
+            line.x_mm = Num(new_x);
+            line.y_mm = Num(new_y);
+        }
+        line.w_mm = Num(fit_w);
+        line.h_mm = Num(fit_h);
+        auto_fitted = true;
+    }
+    const bool moved = has(op, "x_mm") || has(op, "y_mm") || has(op, "w_mm") || has(op, "h_mm") || auto_fitted;
     if (!(has(op, "tail") || has(op, "tails")) && moved) {
         inward_tails_with_box(line, was_box);  // (fukidashi@1: a notch goes with its balloon)
         tails_outside(line);

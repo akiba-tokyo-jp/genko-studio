@@ -263,17 +263,54 @@ std::vector<Issue> lint_bible(const Json& bible) {
         }
     }
     const std::vector<Json> chars = core::iterate(core::py_get(bible, "characters", Json::array()));
+    const auto has_marker = [](const Json& look_obj, std::initializer_list<const char*> words) {
+        std::string blob = core::py_str(core::py_get(look_obj, "hair", Json(""))) + " " +
+                           core::py_str(core::py_get(look_obj, "silhouette", Json(""))) + " " +
+                           core::py_str(core::py_get(look_obj, "eyes", Json("")));
+        for (const Json& m : core::iterate(core::py_or(core::py_get(look_obj, "marks"), Json::array()))) blob += " " + core::py_str(m);
+        for (const Json& o : core::iterate(core::py_or(core::py_get(look_obj, "outfits"), Json::array()))) {
+            if (o.is_object()) blob += " " + core::py_str(core::py_get(o, "desc", Json("")));
+        }
+        for (const char* w : words) {
+            if (blob.find(w) != std::string::npos) return true;
+        }
+        return false;
+    };
     for (std::size_t i = 0; i < chars.size(); ++i) {
         for (std::size_t j = i + 1; j < chars.size(); ++j) {
             const Json la = core::py_get(chars[i], "look", Json::object());
             const Json lb = core::py_get(chars[j], "look", Json::object());
             const Json silhouette = core::py_get(la, "silhouette");
-            if (core::py_equals(core::py_get(la, "hair_value"), core::py_get(lb, "hair_value")) && core::py_truthy(silhouette) &&
-                core::py_equals(silhouette, core::py_get(lb, "silhouette"))) {
+            const bool same_hair_val = core::py_truthy(core::py_get(la, "hair_value")) &&
+                                       core::py_equals(core::py_get(la, "hair_value"), core::py_get(lb, "hair_value"));
+            if (same_hair_val && core::py_truthy(silhouette) && core::py_equals(silhouette, core::py_get(lb, "silhouette"))) {
                 issues.push_back(warning("characters_look_alike", "/characters/" + std::to_string(j) + "/look",
                                          core::py_str(core::py_get(chars[i], "name")) + " と " + core::py_str(core::py_get(chars[j], "name")) +
                                              " はモノクロで見分けにくい（髪の値とシルエットが同じ）",
                                          "hair_value か silhouette を変える"));
+                continue;
+            }
+            // P2: Deeper visual distinction check when hair_value and clothes_value match and neither character carries
+            // high-contrast silhouette/accessory markers (glasses, headgear, long-vs-short hair, or explicit marks).
+            const Json ca = core::py_get(la, "clothes_value");
+            const Json cb = core::py_get(lb, "clothes_value");
+            const bool same_clothes_val = core::py_equals(ca, cb);
+            const bool marks_a = core::py_truthy(core::py_get(la, "marks"));
+            const bool marks_b = core::py_truthy(core::py_get(lb, "marks"));
+            if (same_hair_val && same_clothes_val && !marks_a && !marks_b) {
+                const bool glasses_diff = has_marker(la, {"眼鏡", "メガネ", "グラス", "glasses"}) !=
+                                          has_marker(lb, {"眼鏡", "メガネ", "グラス", "glasses"});
+                const bool head_diff = has_marker(la, {"帽子", "リボン", "カチューシャ", "眼帯", "鉢巻", "フード", "ツインテール", "ポニーテール"}) !=
+                                       has_marker(lb, {"帽子", "リボン", "カチューシャ", "眼帯", "鉢巻", "フード", "ツインテール", "ポニーテール"});
+                const bool length_diff = has_marker(la, {"長髪", "ロング", "肩まで", "腰まで", "坊主", "スキンヘッド"}) !=
+                                         has_marker(lb, {"長髪", "ロング", "肩まで", "腰まで", "坊主", "スキンヘッド"});
+                if (!glasses_diff && !head_diff && !length_diff) {
+                    issues.push_back(warning(
+                        "character_visual_similarity", "/characters/" + std::to_string(j) + "/look",
+                        core::py_str(core::py_get(chars[i], "name")) + " と " + core::py_str(core::py_get(chars[j], "name")) +
+                            " は髪トーン（hair_value）・服装トーンが同じで、眼鏡・髪型長短・装飾などの明確な視覚記号（marks）がないため縮小表示で見分けにくい",
+                        "hair_value / clothes_value を変えるか、眼鏡・ネクタイ/ベスト・髪留め・明確な髪型差を marks と silhouette に入れる"));
+                }
             }
         }
     }
@@ -370,7 +407,10 @@ std::vector<Issue> lint_name_plan(const Json& plan, const Json& script, const Js
     }
     std::vector<std::pair<std::string, std::vector<std::string>>> placed;
     std::vector<Json> shots;
+    std::vector<Json> angles;
     std::vector<std::pair<Json, Json>> sides;
+    // scene_id -> (prop_id -> last explicit count)
+    std::vector<std::pair<std::string, std::vector<std::pair<std::string, std::int64_t>>>> scene_prop_counts;
     std::vector<Json> known_props;
     for (const Json& p : core::iterate(core::py_or(core::py_get(bible, "props"), Json::array()))) {
         if (p.is_object()) known_props.push_back(core::py_get(p, "id"));
@@ -380,6 +420,7 @@ std::vector<Issue> lint_name_plan(const Json& plan, const Json& script, const Js
         const Json& panel = panels[pi];
         const std::string ppath = "/panels/" + std::to_string(pi);
         shots.push_back(core::py_get(panel, "shot", Json("")));
+        angles.push_back(core::py_get(panel, "angle", Json("")));
         const std::vector<Json> beat_ids = core::iterate(core::py_get(panel, "beat_ids", Json::array()));
         for (std::size_t bi = 0; bi < beat_ids.size(); ++bi) {
             const Json& bid = beat_ids[bi];
@@ -451,6 +492,17 @@ std::vector<Issue> lint_name_plan(const Json& plan, const Json& script, const Js
                 breaks.push_back(core::py_str(part));
                 text += breaks.back();
             }
+            const Json looks_for_diamond = letter::looks(bible);
+            const std::string bkind_for_diamond =
+                core::py_get(line, "balloon").is_null() ? std::string("speech") : core::py_str(core::py_get(line, "balloon"));
+            const Json lcfg_for_diamond =
+                looks_for_diamond.contains(bkind_for_diamond) ? looks_for_diamond[bkind_for_diamond] : Json::object();
+            const bool want_diamond =
+                core::truthy_at(line, "diamond_breaks") ||
+                (core::py_get(line, "diamond_breaks").is_null() && core::truthy_at(lcfg_for_diamond, "diamond_breaks"));
+            if (want_diamond && !text.empty()) {
+                breaks = letter::diamond_breaks(text, breaks.size() >= 2 ? breaks.size() : 0);
+            }
             if (core::is_blank(text)) issues.push_back(error("empty_line", lpath + "/breaks", "台詞が空"));
             if (text::length(text) > kMaxBalloonChars) {
                 issues.push_back(error("balloon_too_long", lpath + "/breaks",
@@ -479,6 +531,62 @@ std::vector<Issue> lint_name_plan(const Json& plan, const Json& script, const Js
                                          "企画書の props に足すと、登録した参照画像が絵の依頼に付く"));
             }
         }
+        // P2: props_state count/state continuity tracking within each scene.
+        const std::vector<Json> pstates = core::iterate(core::py_or(core::py_get(panel, "props_state"), Json::array()));
+        if (!pstates.empty()) {
+            std::string panel_scene;
+            for (const Json& bid : beat_ids) {
+                if (bid.is_string() && index.contains(bid.get<std::string>())) {
+                    panel_scene = core::py_str(index[bid.get<std::string>()]["scene_id"]);
+                    break;
+                }
+            }
+            if (panel_scene.empty()) panel_scene = core::py_str(core::py_get(panel, "location_id", Json("_default")));
+            auto sc_it = std::find_if(scene_prop_counts.begin(), scene_prop_counts.end(),
+                                      [&panel_scene](const auto& item) { return item.first == panel_scene; });
+            if (sc_it == scene_prop_counts.end()) {
+                scene_prop_counts.push_back({panel_scene, {}});
+                sc_it = scene_prop_counts.end() - 1;
+            }
+            const std::string action_text = core::py_str(core::py_get(panel, "action", Json("")));
+            const auto explains_change = [&action_text](const std::string& state_text) {
+                const std::string combined = action_text + " " + state_text;
+                for (const char* w : {"増", "減", "飛", "去", "来", "移", "消", "割", "加", "残", "落", "拾", "取", "渡"}) {
+                    if (combined.find(w) != std::string::npos) return true;
+                }
+                return false;
+            };
+            for (std::size_t psi = 0; psi < pstates.size(); ++psi) {
+                const Json& ps = pstates[psi];
+                if (!ps.is_object()) continue;
+                const Json pid = core::py_get(ps, "id");
+                if (!known_props.empty() && !contains(known_props, pid)) {
+                    issues.push_back(warning("unknown_prop", ppath + "/props_state/" + std::to_string(psi) + "/id",
+                                             "小物 " + core::py_str(pid) + " が企画書（props）にない",
+                                             "企画書の props に足すと、参照画像と員数管理が連携する"));
+                }
+                const Json cnt = core::py_get(ps, "count");
+                if (cnt.is_number_integer()) {
+                    const std::int64_t now_n = cnt.get<std::int64_t>();
+                    const std::string pid_str = core::py_str(pid);
+                    const std::string st_str = core::py_str(core::py_or(core::py_get(ps, "state"), Json("")));
+                    auto prev_it = std::find_if(sc_it->second.begin(), sc_it->second.end(),
+                                                [&pid_str](const auto& item) { return item.first == pid_str; });
+                    if (prev_it != sc_it->second.end() && prev_it->second != now_n && !explains_change(st_str)) {
+                        issues.push_back(warning(
+                            "prop_count_inconsistent", ppath + "/props_state/" + std::to_string(psi) + "/count",
+                            "場面 " + panel_scene + " で小物 " + pid_str + " の員数が " + std::to_string(prev_it->second) + " から " +
+                                std::to_string(now_n) + " に変化している（action / state に増減の描写がない）",
+                            "員数を維持するか、action に移動・増減の理由を書く"));
+                    }
+                    if (prev_it != sc_it->second.end()) {
+                        prev_it->second = now_n;
+                    } else {
+                        sc_it->second.emplace_back(pid_str, now_n);
+                    }
+                }
+            }
+        }
         const std::vector<Json> fx = core::iterate(core::py_or(core::py_get(panel, "fx"), Json::array()));
         for (std::size_t fi = 0; fi < fx.size(); ++fi) {
             if (fxwords::resolve(Json(core::py_str(fx[fi])))) continue;
@@ -505,6 +613,25 @@ std::vector<Issue> lint_name_plan(const Json& plan, const Json& script, const Js
         if (run > kMaxSameShotRun) {
             issues.push_back(warning("same_shot_run", "/panels/" + std::to_string(i) + "/shot", "同じ shot（" + core::py_str(shots[i]) + "）が " + std::to_string(run) + " コマ続く",
                                      "寄りと引きを混ぜる"));
+        }
+    }
+    // P2: Warn when a page of 4+ panels converges onto medium/bust-up eye-level framing without wide/close/insert/angle variety.
+    if (panels.size() >= 4) {
+        std::size_t bust_eye_count = 0;
+        bool has_wide_or_insert = false;
+        bool has_angle_variety = false;
+        for (std::size_t i = 0; i < panels.size(); ++i) {
+            const std::string sh = core::py_str(shots[i]);
+            const std::string ag = core::py_str(angles[i]);
+            if ((sh == "MS" || sh == "MCU") && ag == "eye") ++bust_eye_count;
+            if (sh == "ELS" || sh == "LS" || sh == "FS" || sh == "ECU" || sh == "INSERT") has_wide_or_insert = true;
+            if (ag != "eye" && !ag.empty()) has_angle_variety = true;
+        }
+        if (!has_wide_or_insert && !has_angle_variety && bust_eye_count * 4 >= panels.size() * 3) {
+            issues.push_back(warning(
+                "camera_monotony", "/panels",
+                "ページ内のカメラ距離とアングルがアイレベルのバストアップ（MS / MCU）に偏っている",
+                "空気を作る引き（LS / FS）、手元や小物の無言インサート（INSERT / ECU）、アオリ・俯瞰（low / high）を混ぜると日本の漫画らしい緩急が出る"));
         }
     }
     for (std::size_t pi = 0; pi < panels.size(); ++pi) {

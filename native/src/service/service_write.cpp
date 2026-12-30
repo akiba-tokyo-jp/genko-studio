@@ -47,7 +47,9 @@ using core::py_truthy;
 namespace {
 
 constexpr const char* kBriefFromPlan[] = {"shot", "angle", "characters", "location_id", "time", "action", "emotion", "fx", "emphasis", "beat_ids"};
-constexpr const char* kBriefLater[] = {"props", "sfx_at", "bleed", "slant", "overflow", "overflow_pad_mm", "breakout_edges", "allow_border_overlap"};  // (plan fields added later: copied when given)
+constexpr const char* kBriefLater[] = {"props",          "sfx_at",         "bleed",          "slant",
+                                       "overflow",       "overflow_pad_mm","breakout_edges", "allow_border_overlap",
+                                       "camera_facing",  "props_state",    "border_style"};  // (plan fields added later: copied when given)
 
 void append(std::vector<Issue>& to, const std::vector<Issue>& more) { to.insert(to.end(), more.begin(), more.end()); }
 
@@ -185,7 +187,7 @@ std::pair<std::optional<layout::CompiledLayout>, std::vector<Issue>> compile_nam
     }
     layout::CompiledLayout compiled;
     try {
-        compiled = layout::apply_layout(work, page_index, plan, actor);
+        compiled = layout::apply_layout(work, page_index, plan, actor, bible);
     } catch (const layout::LayoutError& exc) {
         return {std::nullopt, {error("layout_failed", exc.where(), exc.message())}};
     }

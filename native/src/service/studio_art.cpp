@@ -14,6 +14,7 @@
 #include "core/frames.hpp"
 #include "core/ops_util.hpp"
 #include "core/paths.hpp"
+#include "core/placement.hpp"
 #include "core/pyconv.hpp"
 #include "core/pynum.hpp"
 #include "core/pyops.hpp"
@@ -910,6 +911,176 @@ std::variant<Json, ToolResult> StudioService::crop_inbox(const fs::path& path, c
     return out;
 }
 
+namespace {
+
+// P0-B1: Fit a bleed panel's artwork into the trim-safe interior of its bleed target box, extending outer bleed
+// bands with the panel's local paper/background tone so foreground props and heads near the edges are never sliced off
+// at trim. Returns nullopt when the panel has no bleed cutoff or (under opportunistic auto mode) no foreground ink
+// enters the cut zone.
+std::optional<std::pair<Json, Json>> trim_safe_bleed_inbox(const fs::path& path, const core::Document& doc, const core::Page& pg,
+                                                           const core::Frame& frame, const std::string& request_id, const Json& image,
+                                                           double pad_mm, bool explicit_trim_safe) {
+    if (!frame.bleed) return std::nullopt;
+    const core::OuterEdges edges = core::outer_edges(pg, frame);
+    if (!edges.left && !edges.top && !edges.right && !edges.bottom) return std::nullopt;
+    const core::Rect target = core::default_target(pg, frame, "bleed", pad_mm);
+    const core::Rect trim = pg.trim_rect_mm();
+    const double tw = target.width.value(), th = target.height.value();
+    if (!(tw > 10.0 && th > 10.0)) return std::nullopt;
+
+    constexpr double kTrimDriftMm = 3.0;
+    const double cut_l = edges.left ? std::max(0.0, (trim.x.value() + kTrimDriftMm) - target.x.value()) : 0.0;
+    const double cut_t = edges.top ? std::max(0.0, (trim.y.value() + kTrimDriftMm) - target.y.value()) : 0.0;
+    const double cut_r = edges.right ? std::max(0.0, (target.x.value() + tw) - (trim.x.value() + trim.width.value() - kTrimDriftMm)) : 0.0;
+    const double cut_b = edges.bottom ? std::max(0.0, (target.y.value() + th) - (trim.y.value() + trim.height.value() - kTrimDriftMm)) : 0.0;
+    if (cut_l + cut_t + cut_r + cut_b < 0.5) return std::nullopt;
+    const double safe_w = tw - cut_l - cut_r;
+    const double safe_h = th - cut_t - cut_b;
+    if (!(safe_w > 8.0 && safe_h > 8.0)) return std::nullopt;
+
+    std::string raw;
+    try {
+        raw = importer::read_source(path, image, 0);
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+    const render::Image src = open_picture(raw);
+    if (src.width() < 16 || src.height() < 16) return std::nullopt;
+    const render::Image gray = src.convert("L");
+    const std::string gbytes = gray.tobytes();
+    const int gw = gray.width(), gh = gray.height();
+    const auto g_at = [&](int x, int y) -> int {
+        return static_cast<unsigned char>(gbytes[static_cast<std::size_t>(y) * static_cast<std::size_t>(gw) + static_cast<std::size_t>(x)]);
+    };
+
+    // Measure foreground dark ink (< 205) near each outer bleed band and paper brightness along the outer border.
+    std::vector<int> border_vals;
+    border_vals.reserve(static_cast<std::size_t>(2 * (gw + gh)));
+    for (int x = 0; x < gw; ++x) {
+        border_vals.push_back(g_at(x, 0));
+        border_vals.push_back(g_at(x, gh - 1));
+    }
+    for (int y = 0; y < gh; ++y) {
+        border_vals.push_back(g_at(0, y));
+        border_vals.push_back(g_at(gw - 1, y));
+    }
+    std::sort(border_vals.begin(), border_vals.end());
+    const int border_p75 = border_vals[border_vals.size() * 3 / 4];
+
+    const auto band_has_ink = [&](int x0, int y0, int x1, int y1) {
+        x0 = std::clamp(x0, 0, gw);
+        x1 = std::clamp(x1, x0, gw);
+        y0 = std::clamp(y0, 0, gh);
+        y1 = std::clamp(y1, y0, gh);
+        const int area = (x1 - x0) * (y1 - y0);
+        if (area <= 0) return false;
+        int dark = 0;
+        for (int y = y0; y < y1; ++y) {
+            for (int x = x0; x < x1; ++x) {
+                if (g_at(x, y) < 205) ++dark;
+            }
+        }
+        return dark >= std::max(8, area / 80);  // >= 1.25% dark strokes in the trim-cut band
+    };
+    const int band_l = static_cast<int>(std::ceil(gw * (cut_l / tw)));
+    const int band_t = static_cast<int>(std::ceil(gh * (cut_t / th)));
+    const int band_r = static_cast<int>(std::ceil(gw * (cut_r / tw)));
+    const int band_b = static_cast<int>(std::ceil(gh * (cut_b / th)));
+    const bool ink_l = cut_l > 0.5 && band_has_ink(0, 0, band_l, gh);
+    const bool ink_t = cut_t > 0.5 && band_has_ink(0, 0, gw, band_t);
+    const bool ink_r = cut_r > 0.5 && band_has_ink(gw - band_r, 0, gw, gh);
+    const bool ink_b = cut_b > 0.5 && band_has_ink(0, gh - band_b, gw, gh);
+
+    if (!explicit_trim_safe) {
+        // Under automatic crop01: "auto", only intervene when light-paper manga art has dark ink entering the bleed-cut zone.
+        if (border_p75 < 230 || !(ink_l || ink_t || ink_r || ink_b)) return std::nullopt;
+    }
+
+    // 1. Crop src to safe_aspect (safe_w / safe_h), biasing away from cutting sides that contain outer foreground ink.
+    render::Image safe_img = src.convert(doc.spec.expression == "color" ? "RGB" : "L");
+    const double safe_aspect = safe_w / safe_h;
+    const double img_aspect = static_cast<double>(safe_img.width()) / static_cast<double>(safe_img.height());
+    if (std::abs(std::log(img_aspect / safe_aspect)) > 0.0198) {
+        if (img_aspect > safe_aspect) {
+            const int keep_w = std::max(8, static_cast<int>(std::lround(safe_img.height() * safe_aspect)));
+            const int slack = safe_img.width() - keep_w;
+            const int x0 = (ink_l && !ink_r) ? 0 : (ink_r && !ink_l) ? slack : slack / 2;
+            safe_img = safe_img.crop(render::Box{x0, 0, x0 + keep_w, safe_img.height()});
+        } else {
+            const int keep_h = std::max(8, static_cast<int>(std::lround(safe_img.width() / safe_aspect)));
+            const int slack = safe_img.height() - keep_h;
+            const int y0 = (ink_t && !ink_b) ? 0 : (ink_b && !ink_t) ? slack : slack / 2;
+            safe_img = safe_img.crop(render::Box{0, y0, safe_img.width(), y0 + keep_h});
+        }
+    }
+
+    // 2. Pad the bleed-cut bands around safe_img using the 90th-percentile local background tone so the full canvas matches target (tw / th).
+    const int sw = safe_img.width(), sh = safe_img.height();
+    const int out_w = std::max(sw, static_cast<int>(std::lround(sw * tw / safe_w)));
+    const int out_h = std::max(sh, static_cast<int>(std::lround(sh * th / safe_h)));
+    const int pad_l = std::clamp(static_cast<int>(std::lround(out_w * (cut_l / tw))), 0, out_w - sw);
+    const int pad_t = std::clamp(static_cast<int>(std::lround(out_h * (cut_t / th))), 0, out_h - sh);
+
+    render::Ink paper_ink = safe_img.mode() == "L" ? render::Ink(255) : render::Ink({255, 255, 255});
+    if (safe_img.mode() == "L") {
+        const std::string sb = safe_img.tobytes();
+        std::vector<int> edge;
+        edge.reserve(static_cast<std::size_t>(2 * (sw + sh)));
+        for (int x = 0; x < sw; ++x) {
+            edge.push_back(static_cast<unsigned char>(sb[static_cast<std::size_t>(x)]));
+            edge.push_back(static_cast<unsigned char>(sb[static_cast<std::size_t>(sh - 1) * static_cast<std::size_t>(sw) + static_cast<std::size_t>(x)]));
+        }
+        for (int y = 0; y < sh; ++y) {
+            edge.push_back(static_cast<unsigned char>(sb[static_cast<std::size_t>(y) * static_cast<std::size_t>(sw)]));
+            edge.push_back(static_cast<unsigned char>(sb[static_cast<std::size_t>(y) * static_cast<std::size_t>(sw) + static_cast<std::size_t>(sw - 1)]));
+        }
+        std::sort(edge.begin(), edge.end());
+        paper_ink = render::Ink(edge[edge.size() * 9 / 10]);
+    } else {
+        std::vector<std::array<int, 4>> samples;
+        const int step_x = std::max(1, sw / 64), step_y = std::max(1, sh / 64);
+        for (int x = 0; x < sw; x += step_x) {
+            const auto p0 = safe_img.getpixel(x, 0);
+            const auto p1 = safe_img.getpixel(x, sh - 1);
+            if (p0.size() >= 3) samples.push_back({static_cast<int>(p0[0] + p0[1] + p0[2]), static_cast<int>(p0[0]), static_cast<int>(p0[1]), static_cast<int>(p0[2])});
+            if (p1.size() >= 3) samples.push_back({static_cast<int>(p1[0] + p1[1] + p1[2]), static_cast<int>(p1[0]), static_cast<int>(p1[1]), static_cast<int>(p1[2])});
+        }
+        for (int y = 0; y < sh; y += step_y) {
+            const auto p0 = safe_img.getpixel(0, y);
+            const auto p1 = safe_img.getpixel(sw - 1, y);
+            if (p0.size() >= 3) samples.push_back({static_cast<int>(p0[0] + p0[1] + p0[2]), static_cast<int>(p0[0]), static_cast<int>(p0[1]), static_cast<int>(p0[2])});
+            if (p1.size() >= 3) samples.push_back({static_cast<int>(p1[0] + p1[1] + p1[2]), static_cast<int>(p1[0]), static_cast<int>(p1[1]), static_cast<int>(p1[2])});
+        }
+        if (!samples.empty()) {
+            std::sort(samples.begin(), samples.end(), [](const auto& a, const auto& b) { return a[0] < b[0]; });
+            const auto& pick = samples[samples.size() * 9 / 10];
+            paper_ink = render::Ink({pick[1], pick[2], pick[3]});
+        }
+    }
+
+    render::Image canvas = render::Image::create(safe_img.mode(), render::Size{out_w, out_h}, paper_ink);
+    canvas.paste(safe_img, render::Point{pad_l, pad_t});
+
+    const fs::path folder = importer::inbox(path) / core::path_from_utf8(request_id);
+    fs::create_directories(folder);
+    const std::string stem = stem_of(py_str(core::py_or(py_get(image, "file"), Json("asset"))));
+    const fs::path out_file = folder / core::path_from_utf8(stem + "_trimsafe.png");
+    util::write_file(out_file, picture_png(canvas));
+
+    Json out_img = Json::object();
+    for (const auto& [key, value] : image.items()) {
+        if (key != "asset") out_img[key] = value;
+    }
+    out_img["file"] = core::path_to_utf8(out_file.lexically_relative(path));
+    Json step = Json::object({{"step", "trim_safe"},
+                              {"ok", true},
+                              {"file", out_img["file"]},
+                              {"bleed_cut_mm", Json::array({core::py_round(cut_l, 2), core::py_round(cut_t, 2), core::py_round(cut_r, 2), core::py_round(cut_b, 2)})}});
+    return std::pair<Json, Json>{std::move(out_img), std::move(step)};
+}
+
+}  // namespace
+
 ToolResult StudioService::take_panel_art(const Json& a) {
     const fs::path path = project_path(a["project"]);
     const Json& request_id = a["request_id"];
@@ -939,6 +1110,36 @@ ToolResult StudioService::take_panel_art(const Json& a) {
     };
     Json image = a["image"];
     Json resolved_crop = a["crop01"];
+    const Json trim_safe_arg = py_get(a, "trim_safe");
+    const bool explicit_trim_safe = py_truthy(trim_safe_arg) || core::py_equals(resolved_crop, Json("trim_safe"));
+    const bool allow_auto_trim_safe =
+        explicit_trim_safe || (core::py_equals(resolved_crop, Json("auto")) && !(trim_safe_arg.is_boolean() && !trim_safe_arg.get<bool>()));
+    if (allow_auto_trim_safe) {
+        const core::Document doc = load_episode(path);
+        if (const auto at = page_at(doc, page)) {
+            const core::Page& pg = doc.page(*at);
+            const core::Frame* target_frame = nullptr;
+            for (const core::Frame* lf : pg.leaf_frames()) {
+                if (lf->id == py_str(frame_id)) {
+                    target_frame = lf;
+                    break;
+                }
+            }
+            if (target_frame != nullptr && target_frame->bleed) {
+                const Json sz = util::or_dict(py_get(*request, "size"));
+                const double pad = core::to_float(core::py_or(py_get(sz, "pad_mm"), Json(2.0)));
+                if (auto padded = trim_safe_bleed_inbox(path, doc, pg, *target_frame, py_str(request_id), image, pad, explicit_trim_safe)) {
+                    image = std::move(padded->first);
+                    steps.push_back(std::move(padded->second));
+                    resolved_crop = Json();
+                } else if (core::py_equals(resolved_crop, Json("trim_safe"))) {
+                    resolved_crop = Json("auto");
+                }
+            } else if (core::py_equals(resolved_crop, Json("trim_safe"))) {
+                resolved_crop = Json("auto");
+            }
+        }
+    }
     if (core::py_equals(resolved_crop, Json("auto"))) {
         resolved_crop = Json();
         std::string raw_pic;
@@ -1039,9 +1240,10 @@ ToolResult StudioService::take_page_art(const Json& a) {
                                  {"upscale", entry.contains("upscale") ? entry["upscale"] : a["upscale"]},
                                  {"method", entry.contains("method") && py_truthy(entry["method"]) ? entry["method"] : a["method"]},
                                  {"crop01", py_get(entry, "crop01")}});
-        for (const char* key : {"above_frames", "clip_to"}) {
+        for (const char* key : {"above_frames", "clip_to", "trim_safe"}) {
             if (entry.contains(key) && !entry[key].is_null()) sub[key] = entry[key];
         }
+        if (!sub.contains("trim_safe") && a.contains("trim_safe") && !a["trim_safe"].is_null()) sub["trim_safe"] = a["trim_safe"];
         ToolResult one = invoke("take_panel_art", sub);
         all_issues.insert(all_issues.end(), one.issues.begin(), one.issues.end());
         if (!one.ok) {

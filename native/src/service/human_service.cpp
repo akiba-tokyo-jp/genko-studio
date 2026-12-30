@@ -167,7 +167,17 @@ Json HumanService::export_book(const std::string& fmt, const fs::path& out, cons
     // book, writes the pages, then takes the lock and reads it again to record the approval, approving whatever another
     // writer changed in between unseen: SPEC COMP-01a)
     Session session(path_, actor_);
-    const core::Document& episode = session.doc();
+    const core::Document& full_episode = session.doc();
+    if (!o.pages.empty()) {
+        const std::int64_t count = static_cast<std::int64_t>(full_episode.pages.size());
+        for (const std::int64_t p : o.pages) {
+            if (!(1 <= p && p <= count)) {
+                return Json::object({{"ok", false}, {"error", "pages は 1〜" + std::to_string(count) + " のページ番号"}});
+            }
+        }
+    }
+    const core::Document sub_doc = o.pages.empty() ? core::Document{} : formats::subset(full_episode, o.pages);
+    const core::Document& episode = o.pages.empty() ? full_episode : sub_doc;
     const bool screen = fmt == "webtoon" || fmt == "sns";
     // (screen outputs are sized in pixels, so print resolution does not apply to them)
     formats::checks::StudioCheck check;
@@ -191,18 +201,20 @@ Json HumanService::export_book(const std::string& fmt, const fs::path& out, cons
         const std::int64_t dpi = py_truthy(o.dpi) ? core::to_int(o.dpi) : (episode.spec.dpi.truthy() ? core::py_int(episode.spec.dpi) : 600);
         written = formats::export_print(episode, out, fmt, dpi, 180, true, o.area, o.color, o.icc, o.screen);
     }
-    try {
-        // (Python reads the book again under the lock here: the same read, for the ids it takes; under this lock the book
-        // is the one written, unless a writer that does not wait for the lock changed it — then it is not approved)
-        const core::Document again = load_episode(path_);
-        if (again.revision != episode.revision) throw storage::RevisionConflict(episode.revision, again.revision);
-        session.apply(Json::array({Json::object({{"op", "approve"}, {"gate", "export"}})}), actor_);
-        session.save(actor_);
-    } catch (...) {
-        // (the approval not recorded: the pages written are taken back, so no export stands without its approval)
-        for (const fs::path& file : written) fs::remove(file, ec);
-        if (!had_folder) fs::remove(out, ec);  // (only when it is empty)
-        throw;
+    if (o.pages.empty()) {
+        try {
+            // (Python reads the book again under the lock here: the same read, for the ids it takes; under this lock the book
+            // is the one written, unless a writer that does not wait for the lock changed it — then it is not approved)
+            const core::Document again = load_episode(path_);
+            if (again.revision != full_episode.revision) throw storage::RevisionConflict(full_episode.revision, again.revision);
+            session.apply(Json::array({Json::object({{"op", "approve"}, {"gate", "export"}})}), actor_);
+            session.save(actor_);
+        } catch (...) {
+            // (the approval not recorded: the pages written are taken back, so no export stands without its approval)
+            for (const fs::path& file : written) fs::remove(file, ec);
+            if (!had_folder) fs::remove(out, ec);  // (only when it is empty)
+            throw;
+        }
     }
     Json files = Json::array();
     for (const fs::path& f : written) files.push_back(util::path_text(f));
