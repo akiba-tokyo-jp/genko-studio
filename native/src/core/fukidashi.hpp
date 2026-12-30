@@ -58,6 +58,9 @@ inline constexpr double kOvalRoom = 0.955 / kOvalGrowth;
 // The border a line of a book of before is given for its border_mm 0: the thinnest line, one pixel at any resolution
 // (up to 3800 dpi) — what 0 drew before fukidashi@1, where it now means no line.
 inline constexpr double kHairlineMm = 0.01;
+// Commercial manga inner breathing room (in multiples of em) between glyph corners and the drawn true-ellipse / box
+// outline when auto-fitting or Studio lettering sizes a spoken balloon (vs legacy 0.15 em superellipse hug).
+inline constexpr double kCommercialPadEm = 0.42;
 
 // Whether a line's balloon is one of the ovals (speech, thought, whisper).
 bool is_oval(const StoryLine& line);

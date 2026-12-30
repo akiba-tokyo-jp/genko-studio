@@ -246,7 +246,8 @@ std::array<double, 9> fit_linspace9(double span) {
     return out;
 }
 
-std::array<double, 2> fit_ellipse_around(const std::vector<std::array<double, 4>>& rects, double pad, double power_n) {
+std::array<double, 2> fit_ellipse_around(const std::vector<std::array<double, 4>>& rects, double pad, double power_n,
+                                         double min_ratio = 0.25, double max_ratio = 4.0) {
     double min_x0 = rects[0][0], max_x1 = rects[0][2], min_y0 = rects[0][1], max_y1 = rects[0][3];
     for (const auto& r : rects) {
         min_x0 = std::min(min_x0, r[0]);
@@ -289,6 +290,7 @@ std::array<double, 2> fit_ellipse_around(const std::vector<std::array<double, 4>
             for (int c = 0; c < 9; ++c) offs.push_back({centre[0] + xs[c], centre[1] + ys[r]});
         }
         for (const double ratio : kFitRatios) {
+            if (ratio < min_ratio - 1e-9 || ratio > max_ratio + 1e-9) continue;
             std::size_t k = 0;
             double least = 0.0;
             for (std::size_t o = 0; o < offs.size(); ++o) {
@@ -379,7 +381,15 @@ std::array<double, 2> auto_fit_balloon_size(const StoryLine& line) {
 
     if (kind == "sfx") return {py_round(text_w, 2), py_round(text_h, 2)};
 
-    constexpr double kFitPad = 0.15;
+    constexpr double kLegacyFitPad = 0.15;
+    const double fit_pad = std::clamp(style_number(line, "padding_em").value_or(kCommercialPadEm), 0.05, 1.5);
+    std::string align = "top";
+    if (line.style.is_object() && line.style.contains("align") && line.style["align"].is_string()) {
+        align = line.style["align"].get<std::string>();
+    } else if (vertical && (kind == "speech" || kind == "thought" || kind == "whisper") && cols.size() >= 2) {
+        align = "center";
+    }
+
     std::array<double, 2> out{text_w, text_h};
     const bool oval_or_shout = (kind == "speech" || kind == "thought" || kind == "whisper" || kind == "shout");
     if (oval_or_shout) {
@@ -390,25 +400,40 @@ std::array<double, 2> auto_fit_balloon_size(const StoryLine& line) {
                                 outline_extra;
             if (vertical) {
                 const double x1 = text_w - static_cast<double>(i) * cell_em * (1.0 + leading);
-                rects.push_back({x1 - cell_em, 0.0, x1, span});
+                const double y0 = align == "center" ? (text_h - span) * 0.5 : align == "bottom" ? (text_h - span) : 0.0;
+                rects.push_back({x1 - cell_em, y0, x1, y0 + span});
             } else {
                 const double y0 = static_cast<double>(i) * cell_em * (1.0 + leading);
-                rects.push_back({0.0, y0, span, y0 + cell_em});
+                const double x0 = align == "center" ? (text_w - span) * 0.5 : align == "right" ? (text_w - span) : 0.0;
+                rects.push_back({x0, y0, x0 + span, y0 + cell_em});
             }
         }
         const bool fuller = (kind == "speech" || kind == "thought" || kind == "whisper") && letters_in_oval(line);
         const double pwr = fuller ? 2.6 : 2.0;
-        const auto oval = fit_ellipse_around(rects, cell_em * kFitPad, pwr);
+        const auto oval_legacy = fit_ellipse_around(rects, cell_em * kLegacyFitPad, pwr);
         double keep = 1.0;
         if (kind == "shout") {
             const double spike = std::clamp(style_number(line, "spike_depth").value_or(0.26), 0.05, 0.6);
             keep = 1.0 - spike - 0.02;
+            const auto oval_shout = fit_ellipse_around(rects, cell_em * fit_pad, 2.0);
+            out = {oval_shout[0] / keep, oval_shout[1] / keep};
         } else if (fuller) {
             keep = kOvalRoom;
+            out = {oval_legacy[0] / keep, oval_legacy[1] / keep};
+            if (fit_pad > kLegacyFitPad + 1e-6) {
+                // Measure directly against the drawn true L2 ellipse so 45-degree diagonal corners keep full fit_pad room,
+                // and keep single-column vertical ovals plump (preventing 1:4 cucumber shapes on whisper/speech).
+                const double min_ratio = vertical ? (kind == "whisper" ? 0.46 : 0.40) : 0.25;
+                const double max_ratio = !vertical ? (kind == "whisper" ? 2.15 : 2.50) : 4.0;
+                const auto oval_true = fit_ellipse_around(rects, cell_em * fit_pad, 2.0, min_ratio, max_ratio);
+                out = {oval_true[0] * 1.015, oval_true[1] * 1.015};
+            }
+        } else {
+            const auto oval_true = fit_ellipse_around(rects, cell_em * fit_pad, 2.0);
+            out = oval_true;
         }
-        out = {oval[0] / keep, oval[1] / keep};
     } else if (kind == "capsule") {
-        const double fit = cell_em * kFitPad;
+        const double fit = cell_em * fit_pad;
         const double narrow = std::min(text_w, text_h);
         const double longer = std::max(text_w, text_h);
         const double radius = narrow / 2.0 + fit + cell_em * 0.3;
@@ -417,17 +442,17 @@ std::array<double, 2> auto_fit_balloon_size(const StoryLine& line) {
         const double length = std::max(2.0 * radius, longer + 2.0 * fit + 2.0 * (radius - into));
         out = text_w <= text_h ? std::array<double, 2>{2.0 * radius, length} : std::array<double, 2>{length, 2.0 * radius};
     } else if (kind == "polygon") {
-        const double fit = cell_em * kFitPad;
+        const double fit = cell_em * fit_pad;
         const int sides = static_cast<int>(style_number(line, "sides").value_or(8.0));
         const double grow = fit_polygon_room(sides);
         out = {(text_w + 2.0 * fit) * grow, (text_h + 2.0 * fit) * grow};
     } else if (is_symbol(kind)) {
-        const double fit = cell_em * kFitPad;
+        const double fit = cell_em * fit_pad;
         const double grow = kind == "diamond" ? 2.05 : kind == "heart" ? 1.65 : 1.85;
         out = {(text_w + 2.0 * fit) * grow, (text_h + 2.0 * fit) * grow};
     } else {
-        double pad = (kind == "none" || kind == "aside") ? 0.0 : cell_em / 4.0;
-        if (kind == "dotted_box" || kind == "tone_box" || kind == "fancy_box") pad *= 3.0;
+        double pad = (kind == "none" || kind == "aside") ? 0.0 : std::max(cell_em / 4.0, cell_em * fit_pad);
+        if (kind == "dotted_box" || kind == "tone_box" || kind == "fancy_box") pad = std::max(cell_em * 0.75, cell_em * fit_pad * 1.35);
         if (kind == "electric") {
             out = {(text_w + 2.0 * pad) / 0.76, (text_h + 2.0 * pad) / 0.76};
         } else {

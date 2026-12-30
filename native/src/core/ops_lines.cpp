@@ -499,6 +499,45 @@ Json merge_style(const Json& current, const Json& change, const PictureCheck& ch
             }
             continue;
         }
+        if (key == "padding_em") {  // (commercial inner breathing margin in multiples of em, 0.05..1.5)
+            if (value.is_null() || value == Json("")) {
+                out.erase(key);
+                continue;
+            }
+            if (!value.is_number() || value.is_boolean()) throw OpError("style padding_em must be between 0.05 and 1.5");
+            const double pad = to_float(value);
+            if (!(0.05 <= pad && pad <= 1.5)) throw OpError("style padding_em must be between 0.05 and 1.5");
+            out[key] = pad;
+            continue;
+        }
+        if (key == "auto_shrink") {  // (allow shrinking even when size_mm is set if the balloon box is too tight)
+            if (value.is_null() || value == Json("")) {
+                out.erase(key);
+            } else {
+                out[key] = py_truthy(value);
+            }
+            continue;
+        }
+        if (key == "dash_style") {  // (modern manga dotted/round-dashed whisper outlines: dots, round or flat)
+            if (value.is_null() || value == Json("")) {
+                out.erase(key);
+                continue;
+            }
+            if (!is_one_of(value, {"dots", "round", "flat"})) throw OpError("style dash_style must be dots, round or flat");
+            out[key] = value;
+            continue;
+        }
+        if (key == "tail_width_mm") {  // (default commercial tail base width in mm when tail.width_mm is omitted)
+            if (value.is_null() || value == Json("")) {
+                out.erase(key);
+                continue;
+            }
+            if (!value.is_number() || value.is_boolean()) throw OpError("style tail_width_mm must be between 0.8 and 15");
+            const double tw = to_float(value);
+            if (!(0.8 <= tw && tw <= 15.0)) throw OpError("style tail_width_mm must be between 0.8 and 15");
+            out[key] = py_round(tw, 2);
+            continue;
+        }
         const auto* spec = std::find_if(std::begin(kStyleKeys), std::end(kStyleKeys), [&](const StyleKey& k) { return k.name == key; });
         if (spec == std::end(kStyleKeys)) unknown_style_key(key);
         if (value.is_null() || value == Json("")) {
@@ -719,9 +758,9 @@ bool tail_hidden(const StoryLine& line, const Json& tip) {
 
 namespace {
 
-// ops._tails_outside: each tail's tip that the balloon now covers moved out past its outline, the same way from its
-// middle (a bigger or moved balloon must not swallow its tail)
-void tails_outside(StoryLine& line, double beyond = 3.0) {
+// ops._tails_outside: each tail's tip that the balloon now covers (or, when min_clearance > 0 during auto_fit, pokes out
+// less than min_clearance mm) moved out past its outline, the same way from its middle.
+void tails_outside(StoryLine& line, double beyond = 3.0, double min_clearance = 0.0) {
     const TailBody body = tail_body(line);
     // (the way out is counted from the balloon's middle — a star's own, where its tails leave from)
     const double w = body.w, h = body.h, cx = body.cx, cy = body.cy + body.star_dy;
@@ -731,8 +770,10 @@ void tails_outside(StoryLine& line, double beyond = 3.0) {
     bool changed = false;
     for (Json& tail : tails) {
         const Json* tip = get(tail, "to");
-        if (tip == nullptr || !py_truthy(*tip) || !tail_hidden(line, *tip)) continue;
+        if (tip == nullptr || !py_truthy(*tip)) continue;
         if (const Json* kind = get(tail, "kind"); kind != nullptr && *kind == Json("inward")) continue;  // (a notch: its tip is inside)
+        const bool hidden = tail_hidden(line, *tip);
+        if (!hidden && !(min_clearance > 0.0)) continue;
         double dx = to_float(subscript(*tip, 0)) - cx;
         double dy = to_float(subscript(*tip, 1)) - cy;
         if (std::abs(dx) + std::abs(dy) < 1e-6) {
@@ -766,6 +807,7 @@ void tails_outside(StoryLine& line, double beyond = 3.0) {
                 }
             }
         }
+        if (!hidden && length >= edge + min_clearance) continue;
         tail["to"] = Json::array({py_round(cx + ux * (edge + beyond), 2), py_round(cy + uy * (edge + beyond), 2)});
         changed = true;
     }
@@ -885,6 +927,24 @@ RubyChange followed(StoryLine& line, const std::string& before, const std::vecto
 
 // --- the ops -------------------------------------------------------------------------------------------------------------
 
+void prepare_auto_fit_style(StoryLine& line) {
+    if (!line.style.is_object()) line.style = Json::object();
+    if (is_oval(line) && line.wrap != "horizontal" && line.text.find('\n') != std::string::npos && !line.style.contains("align")) {
+        line.style["align"] = "center";
+    }
+    const std::string kind = line.balloon.empty() ? std::string("speech") : line.balloon;
+    if ((is_oval(line) || kind == "rounded" || kind == "cloud" || kind == "capsule" || kind == "polygon") && !line.style.contains("padding_em")) {
+        line.style["padding_em"] = kCommercialPadEm;
+    }
+    if (kind == "whisper") {
+        if (!line.style.contains("dash_style") && !line.style.contains("dash_mm")) line.style["dash_style"] = "dots";
+        if (!line.style.contains("border_mm")) line.style["border_mm"] = 0.24;
+        if (!line.style.contains("tail_width_mm")) line.style["tail_width_mm"] = 3.0;
+    } else if (is_oval(line) && !line.style.contains("tail_width_mm")) {
+        line.style["tail_width_mm"] = 3.5;
+    }
+}
+
 void add_line(OpContext& c, const PictureCheck& check) {
     Document& doc = c.doc;
     const Json& op = c.op;
@@ -936,6 +996,7 @@ void add_line(OpContext& c, const PictureCheck& check) {
     }
     line.balloon = balloon_kind(Json(line.balloon));
     if (truthy_at(op, "auto_fit") && !(line.path && !line.path->empty())) {
+        prepare_auto_fit_style(line);
         const auto [fit_w, fit_h] = auto_fit_balloon_size(line);
         if (has(op, "w_mm") || has(op, "h_mm")) {
             const double cx = line.x_mm.value() + line.w_mm.value() / 2.0;
@@ -1055,6 +1116,7 @@ void edit_line(OpContext& c, const PictureCheck& check) {
         c.report = std::move(report);
     }
     if (truthy_at(op, "auto_fit") && !(line.path && !line.path->empty())) {
+        prepare_auto_fit_style(line);
         const auto [fit_w, fit_h] = auto_fit_balloon_size(line);
         const double cx = was_box[0] + was_box[2] / 2.0;
         const double cy = was_box[1] + was_box[3] / 2.0;
@@ -1067,7 +1129,7 @@ void edit_line(OpContext& c, const PictureCheck& check) {
         line.h_mm = Num(fit_h);
         if (!has(op, "tails")) {
             inward_tails_with_box(line, was_box);
-            tails_outside(line);
+            tails_outside(line, 4.4, 3.6);
         }
     }
     require_kept(line, get(op, "frame_id"));
@@ -1135,6 +1197,7 @@ void move_line(OpContext& c) {
     }
     bool auto_fitted = false;
     if (truthy_at(op, "auto_fit") && !(line.path && !line.path->empty())) {
+        prepare_auto_fit_style(line);
         const auto [fit_w, fit_h] = auto_fit_balloon_size(line);
         if (!has(op, "x_mm") && !has(op, "y_mm")) {
             const double cx = was_box[0] + was_box[2] / 2.0;
@@ -1152,7 +1215,11 @@ void move_line(OpContext& c) {
     const bool moved = has(op, "x_mm") || has(op, "y_mm") || has(op, "w_mm") || has(op, "h_mm") || auto_fitted;
     if (!(has(op, "tail") || has(op, "tails")) && moved) {
         inward_tails_with_box(line, was_box);  // (fukidashi@1: a notch goes with its balloon)
-        tails_outside(line);
+        if (auto_fitted) {
+            tails_outside(line, 4.4, 3.6);
+        } else {
+            tails_outside(line);
+        }
     }
     require_kept(line);
 }

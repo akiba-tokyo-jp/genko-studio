@@ -64,7 +64,7 @@ Json balloons() {
 }
 Json cardinal_dirs() { return enumeration({"north", "east", "south", "west"}); }
 Json border_styles() { return enumeration({"solid", "hand_pen", "maru_pen", "rough", "double", "dashed", "dotted"}); }
-Json tail_kinds_schema() { return enumeration({"wedge", "straight", "zigzag", "fade", "bubbles", "inward"}); }
+Json tail_kinds_schema() { return enumeration({"wedge", "straight", "zigzag", "fade", "bubbles", "inward", "none"}); }
 Json beat_kinds() { return enumeration({"action", "dialogue", "monologue", "narration", "sfx"}); }
 
 // LOOK: the look of one kind of text (plus optional organic G-pen balloon outline controls & P1 auto-typesetting toggles)
@@ -75,7 +75,13 @@ Json look() {
                  {"pen_strokes", nullable(kInt)},
                  {"pen_angle", nullable(kNum)},
                  {"auto_tcy", nullable(kBool)},
-                 {"diamond_breaks", nullable(kBool)}});
+                 {"diamond_breaks", nullable(kBool)},
+                 {"padding_em", nullable(kNum)},
+                 {"align", nullable(enumeration({"top", "center", "bottom", "justify"}))},
+                 {"auto_shrink", nullable(kBool)},
+                 {"border_mm", nullable(kNum)},
+                 {"dash_style", nullable(enumeration({"dots", "round", "flat"}))},
+                 {"tail_width_mm", nullable(kNum)}});
 }
 
 Json bible_v1() {
@@ -181,7 +187,12 @@ Json name_plan_v1() {
                                                      {"fill_tone", nullable(fill_tone)},
                                                      {"pinned", nullable(kBool)},
                                                      {"tail_to", nullable(arr(kNum))},
-                                                     {"tail_kind", nullable(tail_kinds_schema())}}))}}),
+                                                     {"tail_kind", nullable(tail_kinds_schema())},
+                                                     {"padding_em", nullable(kNum)},
+                                                     {"align", nullable(enumeration({"top", "center", "bottom", "left", "right", "justify"}))},
+                                                     {"auto_shrink", nullable(kBool)},
+                                                     {"dash_style", nullable(enumeration({"dots", "round", "flat"}))},
+                                                     {"tail_width_mm", nullable(kNum)}}))}}),
                             {{"props", nullable(arr(kStr))},
                              {"bleed", nullable(kBool)},
                              {"slant", nullable(kNum)},
@@ -220,7 +231,8 @@ const std::vector<std::string>& name_plan_extensions() {
         "auto_tcy",       "diamond_breaks", "double",        "wave_mm",        "drip_mm",       "fill_tone",
         "lpi",            "angle",          "pattern",       "to",             "dir",           "radial",
         "inset_mm",       "pinned",         "tail_to",       "tail_kind",      "camera_facing", "props_state",
-        "count",          "state",          "border_style"};
+        "count",          "state",          "border_style",  "padding_em",     "align",         "auto_shrink",
+        "dash_style",     "tail_width_mm"};
     return keys;
 }
 
@@ -229,7 +241,9 @@ const std::vector<std::string>& bible_extensions() {
                                                   "pen_angle",            "auto_tcy",       "diamond_breaks",
                                                   "allow_border_overlap", "finish",         "border_style",
                                                   "spatial",              "north",          "east",
-                                                  "south",                "west",           "furniture_facing"};
+                                                  "south",                "west",           "furniture_facing",
+                                                  "padding_em",           "align",          "auto_shrink",
+                                                  "dash_style",           "tail_width_mm"};
     return keys;
 }
 

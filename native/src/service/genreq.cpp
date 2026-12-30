@@ -291,8 +291,10 @@ std::pair<std::string, std::string> keepout_sentence(const std::vector<Json>& bo
     if (where_en.empty()) where_en = "central";
     const double share = core::py_min(0.9, core::py_max(0.1, (x1 - x0) * (y1 - y0)));
     const std::int64_t tenths = std::max<std::int64_t>(1, core::py_round_int(share * 10));
-    return {where_ja + "の約" + std::to_string(tenths) + "割は台詞用に静かに空けておく。",
-            "Keep the " + where_en + " area (about " + std::to_string(tenths * 10) + "% of the image) calm and empty for speech balloons."};
+    return {where_ja + "の約" + std::to_string(tenths) +
+                "割はフキダシ配置のため人物の顔や細かい描き込みを避けた背景空間にする（画像外周に白い余白枠を作らず、壁・窓・机などの背景線は必ずキャンバスの四辺端まで途切れず描き切ること）。",
+            "Reserve the " + where_en + " area (about " + std::to_string(tenths * 10) +
+                "% of the frame) as calm background space free of faces for speech balloons, while extending background lines (walls, desks, windows) cleanly edge-to-edge to all four canvas borders without any outer white margin or vignette cutoff."};
 }
 
 Json location_of(const core::Document& doc, const Json& location_id) {
@@ -604,6 +606,9 @@ std::pair<Json, std::vector<std::string>> panel_prompt(const core::Document& doc
     if (!keep_ja.empty()) {
         ja.push_back(keep_ja);
         en.push_back(keep_en);
+    } else {
+        ja.push_back("画像外周に白い余白枠やカット絵風の途切れを作らず、背景（壁・窓・机）や人物の描線はキャンバスの四辺端まで途切れず描き切る。");
+        en.push_back("Draw full-frame edge-to-edge panel artwork reaching all four canvas borders without artificial outer white margins or floating vignette cutoffs.");
     }
     for (const Json& c : core::iterate(doc.bible.constraints)) ja.push_back(rstrip(py_str(c), "。") + "。");
     const Json plan = page.plan && py_truthy(*page.plan) ? *page.plan : Json::object();
