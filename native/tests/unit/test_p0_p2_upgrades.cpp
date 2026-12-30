@@ -25,6 +25,7 @@
 #include <string>
 #include <vector>
 
+#include "core/balloon_tails.hpp"
 #include "core/command_bus.hpp"
 #include "core/fukidashi.hpp"
 #include "core/json.hpp"
@@ -40,8 +41,10 @@
 #include "render/ops_registry.hpp"
 #include "render/page.hpp"
 #include "render/png.hpp"
+#include "render/text/lettering.hpp"
 #include "service/book.hpp"
 #include "service/human_service.hpp"
+#include "service/layout.hpp"
 #include "service/letter.hpp"
 #include "service/lint.hpp"
 #include "service/stylecat.hpp"
@@ -387,9 +390,13 @@ private slots:
 
         const Document loaded = genko::service::load_episode(utf8_path(dir.path()) / "solo.genko");
         QCOMPARE(loaded.story.size(), std::size_t{2});
-        // On-screen solo speaker (minato) HAS a speech tail; off-screen speaker (aoi) has NO tail!
+        // On-screen solo speaker (minato) HAS an outward speech tail; off-screen speaker (aoi, speaking from corridor)
+        // receives an inward notch (裏ツノ) inside its own balloon rather than pointing an outward tail at minato!
         QVERIFY2(loaded.story[0].tail.has_value(), "On-screen solo speaker must receive a speech tail");
-        QVERIFY2(!loaded.story[1].tail.has_value(), "Off-screen speaker must remain tail-less");
+        QVERIFY2(!genko::core::tail_hidden(loaded.story[0], Json::array({loaded.story[0].tail->x.value(), loaded.story[0].tail->y.value()})),
+                 "On-screen speaker tail must protrude outward");
+        QVERIFY2(!loaded.story[1].tails.empty() && loaded.story[1].tails[0].value("kind", std::string()) == "inward",
+                 "Off-screen speaker must receive an inward (裏ツノ) tail rather than an outward tail");
     }
 
     // P0-B1 & P0-B2: Bleed panel trim_safe prevents foreground ink at outer bleed edges from being sliced off at trim;
@@ -962,6 +969,358 @@ private slots:
             "human:tester").doc;
         const render::Image solid_rendered = render::render_page(solid_doc.page(0), 150, ropts, &solid_doc).image;
         QVERIFY(hand_rendered.tobytes() != solid_rendered.tobytes());
+    }
+
+    // Balloon inner breathing margin (`padding_em`), vertical column centering (`align: "center"`), safety shrinking
+    // (`auto_shrink` when `size_mm` is set inside a squeezed box), and `balloon_padding_tight` detection.
+    void testCommercialBalloonPaddingCenteringAndTightCheck() {
+        // 1. Katakana 14-char phrase upgrades from a top-heavy 3-col [6,5,3] wedge to a true 4-col diamond [2,4,5,3].
+        const std::vector<std::string> math_cols =
+            genko::service::letter::diamond_breaks("数学ワークの白紙提出について", 3);
+        QVERIFY2(math_cols.size() >= 3, "Expected multi-column diamond split");
+        std::size_t max_mid = 0;
+        for (std::size_t m = 1; m + 1 < math_cols.size(); ++m) {
+            max_mid = std::max(max_mid, genko::service::text::length(math_cols[m]));
+        }
+        QVERIFY2(genko::service::text::length(math_cols.front()) <= max_mid &&
+                     genko::service::text::length(math_cols.back()) <= max_mid,
+                 "Outer columns must never bulge past middle columns in diamond_breaks");
+
+        // 2. Cramped balloon (`24.5 x 37.0 mm` with `size_mm: 4.7`, top-aligned [6,5,3]) triggers `balloon_padding_tight`
+        //    even though ink doesn't cross outside 106% (`balloon_text_overflow`).
+        Document doc = genko::core::new_episode("tight", Num(1), 1, genko::core::PageSpec::b4_comic());
+        doc.studio = Json::object({{"autonomy", "review_at_end"}});
+        const std::string fid = doc.page(0).leaf_frames().front()->id;
+        doc = genko::service::apply_ops(
+                  doc,
+                  Json::array({Json::object({{"op", "add_line"},
+                                             {"id", "l_tight"},
+                                             {"page", 1},
+                                             {"frame_id", fid},
+                                             {"balloon", "speech"},
+                                             {"text", "数学ワークの\n白紙提出に\nついて"},
+                                             {"x_mm", 40.0},
+                                             {"y_mm", 40.0},
+                                             {"w_mm", 24.5},
+                                             {"h_mm", 37.0},
+                                             {"style", Json::object({{"size_mm", 4.7}})}})}),
+                  "human:tester")
+                  .doc;
+        const Json tight_issues = genko::formats::checks::page_issues(doc, doc.page(0));
+        QVERIFY2(has_issue_code(tight_issues, "balloon_padding_tight"), tight_issues.dump().c_str());
+
+        // 3. `edit_line` with `auto_fit: true` applies `align: "center"` + `padding_em: 0.42` and eliminates `balloon_padding_tight`.
+        doc = genko::service::apply_ops(
+                  doc,
+                  Json::array({Json::object({{"op", "edit_line"},
+                                             {"id", "l_tight"},
+                                             {"text", "数学\nワークの\n白紙提出に\nついて"},
+                                             {"auto_fit", true}})}),
+                  "human:tester")
+                  .doc;
+        const genko::core::StoryLine* fitted_line = find_story_line(doc, "l_tight");
+        QVERIFY(fitted_line != nullptr);
+        QCOMPARE(fitted_line->style["align"], Json("center"));
+        QVERIFY(fitted_line->style.contains("padding_em") && fitted_line->style["padding_em"].get<double>() >= 0.4);
+        const render::text::SetLayout sl_centered =
+            render::text::set_layout(*fitted_line, 300, std::nullopt, render::text::LetterParts{false, true, false, false});
+        QCOMPARE(sl_centered.set.align, std::string("center"));
+        QCOMPARE(sl_centered.set.rows.size(), std::size_t{4});
+        // Outer 2-char column "数学" must start vertically below the middle 5-char column "白紙提出に" (`start > 0`).
+        QVERIFY2(sl_centered.set.rows[0].start > sl_centered.set.rows[2].start + 10.0,
+                 "Shorter outer column must be vertically centered inside oval balloon");
+        const Json roomy_issues = genko::formats::checks::page_issues(doc, doc.page(0));
+        QVERIFY2(!has_issue_code(roomy_issues, "balloon_padding_tight"), roomy_issues.dump().c_str());
+        QVERIFY2(!has_issue_code(roomy_issues, "balloon_text_overflow"), roomy_issues.dump().c_str());
+
+        // 4. When a balloon box with `size_mm` + `padding_em` is manually squeezed smaller, `auto_shrink` steps `em` down
+        //    so the inner white margin is preserved instead of jamming glyphs against the outline.
+        const std::int64_t full_em = sl_centered.layout.em;
+        doc = genko::service::apply_ops(
+                  doc,
+                  Json::array({Json::object({{"op", "move_line"}, {"id", "l_tight"}, {"w_mm", 22.0}, {"h_mm", 26.0}})}),
+                  "human:tester")
+                  .doc;
+        const genko::core::StoryLine* squeezed_line = find_story_line(doc, "l_tight");
+        QVERIFY(squeezed_line != nullptr);
+        const render::text::Layout sl_shrunk = render::text::text_layout(*squeezed_line, 300);
+        QVERIFY2(sl_shrunk.em < full_em, "Squeezed balloon with padding_em must auto-shrink em to preserve margin");
+        const Json squeezed_issues = genko::formats::checks::page_issues(doc, doc.page(0));
+        QVERIFY2(!has_issue_code(squeezed_issues, "balloon_text_overflow"), squeezed_issues.dump().c_str());
+        QVERIFY2(!has_issue_code(squeezed_issues, "balloon_padding_tight"), squeezed_issues.dump().c_str());
+    }
+
+    // Panel edge & background fixes:
+    // 1) SNS / `formats::trimmed` runs dot-free monochrome paper-white leveling (`finish = true, dots = false`) so AI
+    //    off-white paper washes (e.g. 240 vs 255) never leave rectangular grey cutoff seams inside panels.
+    // 2) `trim_safe` maps artwork across 100% of `trim_rect_mm` (`kTrimDriftMm = 0.0`) and mirror-extrudes outer print
+    //    bleed so lines reach the very edge of the trimmed page without a 3mm white margin cutoff.
+    // 3) `generation_request` prompts enforce edge-to-edge background lines without outer vignette margins, and
+    //    `take_panel_art` auto-trims thin premature blank outer rims (`edge_trim`) so lines connect cleanly to panel borders.
+    void testSnsWhitePointLevelingFullTrimBleedAndEdgeGapTrim() {
+        QTemporaryDir dir;
+        const fs::path root = utf8_path(dir.path());
+        StudioService agent(root, "ai:test");
+        QVERIFY(agent.call("create_project", Json::array(),
+                           Json::object({{"name", "edge.genko"}, {"title", "端テスト"}, {"pages", 1}, {"autonomy", "review_at_end"}}))
+                    .ok);
+        Json bible = base_bible();
+        bible["style"]["finish"] = Json::object({{"mode", "grayscale"}, {"white", 236}, {"black", 36}, {"hysteresis", true}});
+        QVERIFY(agent.call("set_bible", Json::array(), Json::object({{"project", "edge.genko"}, {"bible", bible}, {"commit", true}})).ok);
+
+        const Json script = Json::object({
+            {"scenes",
+             Json::array({Json::object({{"id", "s1"},
+                                        {"summary", "教室"},
+                                        {"location_id", "classroom"},
+                                        {"time", "evening"},
+                                        {"beats",
+                                         Json::array({Json::object({{"id", "b1"},
+                                                                    {"kind", "dialogue"},
+                                                                    {"speaker_id", "aoi"},
+                                                                    {"text", "窓まで描く"},
+                                                                    {"emotion", "calm"},
+                                                                    {"page", 1},
+                                                                    {"reveal", false}})})}})})},
+        });
+        QVERIFY(agent.call("set_script", Json::array(), Json::object({{"project", "edge.genko"}, {"script", script}, {"commit", true}})).ok);
+
+        const Json plan = Json::object({
+            {"page", 1},
+            {"turn_role", "normal"},
+            {"template", nullptr},
+            {"tiers",
+             Json::array({
+                 Json::object({{"h", 0.5}, {"cols", Json::array({Json::object({{"slot", "p1"}, {"w", 1.0}, {"rows", nullptr}})})}}),
+                 Json::object({{"h", 0.5}, {"cols", Json::array({Json::object({{"slot", "p2"}, {"w", 1.0}, {"rows", nullptr}})})}}),
+             })},
+            {"panels",
+             Json::array({
+                 Json::object({{"slot", "p1"},
+                               {"shot", "MS"},
+                               {"angle", "eye"},
+                               {"location_id", "classroom"},
+                               {"time", "evening"},
+                               {"characters",
+                                Json::array({Json::object({{"id", "aoi"},
+                                                           {"pose", "立つ"},
+                                                           {"expression", "静か"},
+                                                           {"facing", "front"},
+                                                           {"pos", "right_third"},
+                                                           {"scale", 0.9},
+                                                           {"tag", nullptr}})})},
+                               {"action", "引き戸の前に立つ"},
+                               {"emotion", "calm"},
+                               {"fx", Json::array()},
+                               {"emphasis", 0.4},
+                               {"cross", false},
+                               {"beat_ids", Json::array({"b1"})},
+                               {"lines", Json::array({Json::object({{"beat_id", "b1"}, {"balloon", "speech"}, {"breaks", Json::array({"窓まで描く"})}})})}}),
+                 Json::object({{"slot", "p2"},
+                               {"shot", "FS"},
+                               {"angle", "eye"},
+                               {"location_id", "classroom"},
+                               {"time", "evening"},
+                               {"characters", Json::array()},
+                               {"action", "右端まで続く窓枠と下端の机"},
+                               {"emotion", "calm"},
+                               {"fx", Json::array()},
+                               {"emphasis", 0.8},
+                               {"cross", false},
+                               {"bleed", true},
+                               {"beat_ids", Json::array()},
+                               {"lines", Json::array()}}),
+             })},
+        });
+        QVERIFY(agent.call("submit_name", Json::array(), Json::object({{"project", "edge.genko"}, {"plan", plan}, {"commit", true}})).ok);
+
+        const Document doc0 = genko::service::load_episode(root / "edge.genko");
+        const std::string fid_framed = doc0.page(0).leaf_frames().at(0)->id;
+        const std::string fid_bleed = doc0.page(0).leaf_frames().at(1)->id;
+
+        // Check Fix 3 prompt wording on both keepout (p1) and non-keepout (p2) panels.
+        const ToolResult req1 =
+            agent.call("generation_request", Json::array(), Json::object({{"project", "edge.genko"}, {"page", 1}, {"frame_id", fid_framed}}));
+        const ToolResult req2 =
+            agent.call("generation_request", Json::array(), Json::object({{"project", "edge.genko"}, {"page", 1}, {"frame_id", fid_bleed}}));
+        QVERIFY(req1.ok && req2.ok);
+        QVERIFY2(req1.data["request"]["prompt"]["ja"].get<std::string>().find("四辺端まで途切れず描き切る") != std::string::npos,
+                 req1.data["request"]["prompt"]["ja"].dump().c_str());
+        QVERIFY2(req1.data["request"]["prompt"]["en"].get<std::string>().find("edge-to-edge to all four canvas borders") != std::string::npos,
+                 req1.data["request"]["prompt"]["en"].dump().c_str());
+        QVERIFY2(req2.data["request"]["prompt"]["en"].get<std::string>().find("edge-to-edge") != std::string::npos,
+                 req2.data["request"]["prompt"]["en"].dump().c_str());
+
+        // Panel 1 (framed): left 15% pure white (255), right 85% AI off-white wash (242), PLUS a 16-px premature blank
+        // top gap above a vertical door line (`x = 900..916, y = 16..899`).
+        const std::string rid1 = req1.data["request"]["id"].get<std::string>();
+        render::Image art1 = render::Image::create("L", render::Size{1400, 900}, render::Ink(242));
+        art1.paste(render::Ink(255), render::Box{0, 0, 210, 900});    // simulated AI left background cutoff seam (255 vs 242)
+        art1.paste(render::Ink(255), render::Box{0, 0, 1400, 16});    // simulated 16-px premature blank top gap
+        art1.paste(render::Ink(18), render::Box{900, 16, 918, 900});  // vertical door frame stroke stopping 16 px short of top
+        const fs::path f1 = root / "edge.genko" / "studio" / "inbox" / rid1 / "p1.png";
+        fs::create_directories(f1.parent_path());
+        genko::storage::write_atomic(f1, png_of(art1));
+
+        const ToolResult tk1 = agent.call("take_panel_art", Json::array(),
+                                          Json::object({{"project", "edge.genko"},
+                                                        {"request_id", rid1},
+                                                        {"image", Json::object({{"file", "studio/inbox/" + rid1 + "/p1.png"}, {"origin", kAgentOrigin}})},
+                                                        {"crop01", "auto"},
+                                                        {"upscale", false}}));
+        QVERIFY2(tk1.ok, tk1.to_dict().dump().c_str());
+        bool saw_edge_trim = false;
+        for (const Json& s : tk1.data["steps"]) {
+            if (s.value("step", std::string()) == "edge_trim") saw_edge_trim = true;
+        }
+        QVERIFY2(saw_edge_trim, tk1.data["steps"].dump().c_str());
+
+        // Panel 2 (bleed): horizontal window sill (`y = 400..424`) reaching all the way to `x = 1599`, plus bottom prop (`y = 860..898`).
+        const std::string rid2 = req2.data["request"]["id"].get<std::string>();
+        render::Image art2 = render::Image::create("L", render::Size{1600, 900}, render::Ink(243));
+        art2.paste(render::Ink(16), render::Box{200, 400, 1600, 424});  // line extending all the way to the right edge
+        art2.paste(render::Ink(16), render::Box{450, 860, 1150, 898});  // bottom prop near trim edge
+        const fs::path f2 = root / "edge.genko" / "studio" / "inbox" / rid2 / "p2.png";
+        fs::create_directories(f2.parent_path());
+        genko::storage::write_atomic(f2, png_of(art2));
+
+        const ToolResult tk2 = agent.call("take_panel_art", Json::array(),
+                                          Json::object({{"project", "edge.genko"},
+                                                        {"request_id", rid2},
+                                                        {"image", Json::object({{"file", "studio/inbox/" + rid2 + "/p2.png"}, {"origin", kAgentOrigin}})},
+                                                        {"crop01", "auto"},
+                                                        {"upscale", false}}));
+        QVERIFY2(tk2.ok, tk2.to_dict().dump().c_str());
+
+        // Render via `formats::trimmed` (used by `export_sns` / `export_webtoon`):
+        // 1) Verify off-white 242 background in Panel 1 leveled cleanly to pure 255 white (matching the 255 left strip!).
+        // 2) Verify the horizontal window sill in bleed Panel 2 reaches the very right pixel column (`trimmed.width() - 1`)!
+        const Document doc_done = genko::service::load_episode(root / "edge.genko");
+        const render::Image trimmed_img = genko::formats::trimmed(doc_done.page(0), doc_done, 100).convert("L");
+        // Sample inside Panel 1 across the former 255-vs-242 seam (around y = 25% of trimmed page, x = 18% vs x = 35%):
+        const int y_p1 = trimmed_img.height() / 4;
+        const double left_paper = trimmed_img.getpixel(trimmed_img.width() * 18 / 100, y_p1)[0];
+        const double mid_paper = trimmed_img.getpixel(trimmed_img.width() * 35 / 100, y_p1)[0];
+        QCOMPARE(left_paper, 255.0);
+        QCOMPARE(mid_paper, 255.0);
+
+        // Verify dark window sill reaches the rightmost column (`x = trimmed_img.width() - 2`) in the bottom bleed half!
+        int right_edge_dark = 0;
+        for (int y = trimmed_img.height() / 2; y < trimmed_img.height(); ++y) {
+            if (trimmed_img.getpixel(trimmed_img.width() - 2, y)[0] < 80.0) ++right_edge_dark;
+        }
+        QVERIFY2(right_edge_dark >= 3, "Bleed panel stroke must reach 100% to the right trim edge without a 3mm white margin cutoff!");
+    }
+
+    void testModernShortTailOffpanelInwardAndRoundDottedWhisper() {
+        // 1. Distant speaker tail is clamped to a crisp modern 3.8..5.8 mm short pointer (never a 20+ mm harpoon).
+        const genko::service::Box balloon_box{50.0, 60.0, 26.0, 42.0};
+        const genko::service::Box distant_head{145.0, 58.0, 22.0, 26.0};
+        const auto distant_tip = genko::service::letter::tail_to(balloon_box, distant_head, "speech");
+        QVERIFY(distant_tip.has_value());
+        const double sx = balloon_box[0] + balloon_box[2] * 0.5;
+        const double sy = balloon_box[1] + balloon_box[3] * 0.5;
+        const double dx = (*distant_tip)[0] - sx;
+        const double dy = (*distant_tip)[1] - sy;
+        const double tip_dist = std::hypot(dx, dy);
+        const double ux = dx / tip_dist;
+        const double uy = dy / tip_dist;
+        const double edge_r = 1.0 / std::hypot(ux / (balloon_box[2] * 0.5), uy / (balloon_box[3] * 0.5));
+        const double protrusion_mm = tip_dist - edge_r;
+        QVERIFY2(protrusion_mm >= 3.7 && protrusion_mm <= 5.8,
+                 qPrintable(QStringLiteral("Expected modern short pointer 3.7..5.8 mm, got %1 mm").arg(protrusion_mm)));
+
+        // 2. Studio lettering:
+        //    - Off-panel speaker (`aoi` not in `panel.characters` while `minato` is on-panel) receives an `inward` (裏ツノ) tail clear of text.
+        //    - Single-column `whisper` ("……ほんとうに？") gets `dash_style: "dots"`, `border_mm: 0.24`, and plump aspect ratio `w/h >= 0.44`.
+        const Json plan = Json::parse(R"({
+            "page": 1,
+            "tiers": [{"h": 1.0, "cols": [{"slot": "p1", "w": 1.0, "rows": null}]}],
+            "panels": [{
+                "slot": "p1",
+                "shot": "MS",
+                "characters": [{"id": "minato", "pos": "center"}],
+                "lines": [
+                    {"beat_id": "b1", "balloon": "speech", "breaks": ["……っ", "ひとりで", "抱えるなよ"]},
+                    {"beat_id": "b2", "balloon": "whisper", "breaks": ["……ほんとうに？"]}
+                ]
+            }]
+        })");
+        const Json bible = Json::parse(R"({
+            "characters": [{"id": "minato", "name": "湊"}, {"id": "aoi", "name": "葵"}]
+        })");
+        Document doc = genko::core::new_episode("ModernTailWhisper", Num(1), 1, genko::core::PageSpec::a4_mono());
+        genko::service::Work work{doc, Json::array()};
+        const auto compiled = genko::service::layout::apply_layout(work, Json(1), plan, "ai:test");
+        const auto [placements, issues] =
+            genko::service::letter::place_page(plan, compiled, bible, Json{{"b1", "aoi"}, {"b2", "minato"}});
+        QCOMPARE(placements.size(), std::size_t{2});
+
+        // Off-panel Aoi line has an automatic `inward` notch tail!
+        const auto& offpanel_line = placements[0];
+        QVERIFY2(offpanel_line.tails.has_value() && offpanel_line.tails->is_array() && !offpanel_line.tails->empty(),
+                 "Off-panel speaker should receive an inward tail!");
+        QCOMPARE((*offpanel_line.tails)[0].value("kind", std::string()), std::string("inward"));
+
+        // Single-column whisper has `dash_style: "dots"` and plump ratio `w / h >= 0.44` (not 0.25 cucumber!).
+        const auto& whisper_line = placements[1];
+        QVERIFY(whisper_line.style.has_value());
+        QCOMPARE(whisper_line.style->value("dash_style", std::string()), std::string("dots"));
+        QVERIFY2(whisper_line.w_mm / whisper_line.h_mm >= 0.44,
+                 qPrintable(QStringLiteral("1-column whisper must be plump (>= 0.44), got %1 (%2 x %3)")
+                                .arg(whisper_line.w_mm / whisper_line.h_mm)
+                                .arg(whisper_line.w_mm)
+                                .arg(whisper_line.h_mm)));
+
+        work.apply(genko::service::letter::placements_to_ops(Json(1), placements, compiled), "ai:test");
+        // Verify 0 `inward_tail_hits_text` or `balloon_text_overflow` warnings, and verify discrete round dots render on whisper!
+        const auto page_issues = genko::formats::checks::page_issues(work.doc, work.doc.page(0));
+        for (const Json& iss : page_issues) {
+            const std::string code = iss.value("code", std::string());
+            QVERIFY2(code != "inward_tail_hits_text" && code != "balloon_text_overflow" && code != "tail_hidden",
+                     iss.dump().c_str());
+        }
+
+        // Render the whisper balloon region at 300 dpi and confirm alternating dark dots & pure white gaps along its top/left rim.
+        const render::Image rendered = render::render_page(work.doc.page(0), 300, {}, &work.doc).image.convert("L");
+        const auto mm_to_px = [](double mm) { return static_cast<int>(std::lround(mm / 25.4 * 300.0)); };
+        const int wx0 = std::max(0, mm_to_px(whisper_line.x_mm) - 4);
+        const int wx1 = std::min(rendered.width(), mm_to_px(whisper_line.x_mm + whisper_line.w_mm) + 4);
+        const int wy_mid = std::clamp(mm_to_px(whisper_line.y_mm + whisper_line.h_mm * 0.5), 10, rendered.height() - 10);
+        // Walk vertically along a thin strip containing the left oval flank (`wx0 .. wx0 + 18`) over `±8 mm` around `wy_mid`
+        // and count transitions between dark dot pixels (`< 120`) and pure white gap rows (`> 245`).
+        int dot_runs = 0;
+        bool in_dot = false;
+        const int y_span = mm_to_px(10.0);
+        for (int y = std::max(0, wy_mid - y_span); y < std::min(rendered.height(), wy_mid + y_span); ++y) {
+            double darkest = 255.0;
+            for (int x = wx0; x < std::min(wx1, wx0 + 22); ++x) {
+                darkest = std::min(darkest, rendered.getpixel(x, y)[0]);
+            }
+            if (darkest < 120.0 && !in_dot) {
+                in_dot = true;
+                ++dot_runs;
+            } else if (darkest > 245.0) {
+                in_dot = false;
+            }
+        }
+        QVERIFY2(dot_runs >= 6, qPrintable(QStringLiteral("Expected >= 6 discrete round dots along whisper flank, got %1").arg(dot_runs)));
+
+        // 3. Verify `auto_fit: true` rescues a barely-protruding 0.45 mm tail nub out to ~4.4 mm so it never disappears.
+        const std::string whisper_id = work.doc.story[1].id;
+        const double w_cy = work.doc.story[1].y_mm.value() + work.doc.story[1].h_mm.value() * 0.5;
+        const double w_left = work.doc.story[1].x_mm.value();
+        // Set a tiny 0.4 mm nub on the left edge, then run edit_line with auto_fit: true.
+        work.doc = genko::service::bus()
+                       .apply(work.doc,
+                              Json::array({Json{{"op", "move_line"}, {"id", whisper_id}, {"tail", Json::array({w_left - 0.4, w_cy})}},
+                                           Json{{"op", "edit_line"}, {"id", whisper_id}, {"auto_fit", true}}}),
+                              genko::core::Actor("human:author"))
+                       .doc;
+        QVERIFY(work.doc.story[1].tail.has_value());
+        const double rescued_protrusion = work.doc.story[1].x_mm.value() - work.doc.story[1].tail->x.value();
+        QVERIFY2(rescued_protrusion >= 3.8,
+                 qPrintable(QStringLiteral("Expected rescued tail protrusion >= 3.8 mm, got %1 mm").arg(rescued_protrusion)));
     }
 };
 

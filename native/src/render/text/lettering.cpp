@@ -1782,6 +1782,8 @@ Layout layout_of(const core::StoryLine& line, int dpi, const std::optional<std::
     const std::int64_t h = px(letters_box(line).h, dpi);
     const bool vertical = line.wrap == "vertical";
     const bool tcy = core::py_truthy(at(st, "tcy"));
+    const bool has_custom_pad = at(st, "padding_em").is_number();
+    const double fit_pad = has_custom_pad ? std::clamp(core::to_float(at(st, "padding_em")), 0.05, 1.5) : kFitPad;
     std::int64_t em = 0;
     bool fixed = false;
     if (!shape.empty()) {  // (type@1: its size, or the lines' default)
@@ -1789,7 +1791,8 @@ Layout layout_of(const core::StoryLine& line, int dpi, const std::optional<std::
         fixed = true;
     } else if (core::py_truthy(at(st, "size_mm"))) {
         em = px(core::to_float(at(st, "size_mm")), dpi);
-        fixed = true;
+        const bool want_shrink = at(st, "auto_shrink").is_boolean() ? at(st, "auto_shrink").get<bool>() : has_custom_pad;
+        fixed = !want_shrink;
     } else if (kind == "sfx") {
         const std::u32string text = u32(line.text.empty() ? std::string(" ") : line.text);
         const auto first = std::max<std::int64_t>(
@@ -1875,9 +1878,9 @@ Layout layout_of(const core::StoryLine& line, int dpi, const std::optional<std::
     // ellipse of its box, as before)
     const bool fuller = hug && one_of(kind, kUneven) && hand_drawn(st);
     const double keep = !hug ? 1.0 : fuller ? 0.955 : hug_keep(kind, st);
-    const double power = fuller ? kHandPower : 2.0;
-    const double oval_w = static_cast<double>(w) * keep;
-    const double oval_h = static_cast<double>(h) * keep;
+    const double power = (has_custom_pad && fuller) ? 2.0 : (fuller ? kHandPower : 2.0);
+    const double oval_w = (has_custom_pad && fuller) ? static_cast<double>(w) * core::kOvalGrowth : static_cast<double>(w) * keep;
+    const double oval_h = (has_custom_pad && fuller) ? static_cast<double>(h) * core::kOvalGrowth : static_cast<double>(h) * keep;
     // (fukidashi@1: a capsule and a polygon hold the letters in their own shape; the ovals and the bursts in an oval)
     // (fukidashi@2: a symbol holds them in the room it leaves — the diamond itself, a star's and a flower's valleys, a
     // heart below its cleft)
@@ -1913,11 +1916,16 @@ Layout layout_of(const core::StoryLine& line, int dpi, const std::optional<std::
     const auto room = [&](std::int64_t size) -> std::pair<double, double> {
         if (shape == "point") return {kUnbroken, kUnbroken};  // (type@1: broken only where its text breaks)
         if (shape == "box") return {static_cast<double>(w), static_cast<double>(h)};
-        const double pad = kind == "none" || kind == "sfx" ? 0.0 : static_cast<double>(std::max<std::int64_t>(2, floordiv(size, 4)));
+        const double pad =
+            kind == "none" || kind == "sfx"
+                ? 0.0
+                : has_custom_pad ? std::max(2.0, static_cast<double>(size) * fit_pad)
+                                 : static_cast<double>(std::max<std::int64_t>(2, floordiv(size, 4)));
         if (hug) {  // (the columns may run the ellipse's height; whether they fit is judged by their shape below)
-            const double margin = static_cast<double>(2 * size) * kFitPad;
-            // (a capsule and a polygon are sized close round their words: the columns may run their whole room)
-            const double slack = shaped ? 1.0 : 0.92;
+            const double margin = static_cast<double>(2 * size) * fit_pad;
+            // (a capsule and a polygon are sized close round their words: the columns may run their whole room;
+            //  when padding_em already reserves explicit breathing margin on the true ellipse, avoid an extra 0.92 haircut)
+            const double slack = (shaped || has_custom_pad) ? 1.0 : 0.92;
             if (symbol) return {oval_w * symbol_across - margin, oval_h * symbol_down - margin};
             return {(oval_w - margin) * slack, (oval_h - margin) * slack};
         }
@@ -1952,7 +1960,7 @@ Layout layout_of(const core::StoryLine& line, int dpi, const std::optional<std::
         bool fits = false;
         if (hug) {
             const auto rects = ink_rects(image, em);
-            fits = rects.empty() || fitted(block_points(rects, static_cast<double>(em) * kFitPad)).worst <= 1.03;
+            fits = rects.empty() || fitted(block_points(rects, static_cast<double>(em) * fit_pad)).worst <= 1.03;
         } else {
             fits = image.width() <= inner_w * 1.02 && image.height() <= inner_h * 1.02;
         }
@@ -2063,7 +2071,7 @@ Layout layout_of(const core::StoryLine& line, int dpi, const std::optional<std::
     if (hug) {
         const auto rects = ink_rects(image, em);
         if (!rects.empty()) {
-            const Fit fit = fitted(block_points(rects, static_cast<double>(em) * kFitPad));
+            const Fit fit = fitted(block_points(rects, static_cast<double>(em) * fit_pad));
             std::int64_t x0 = rects[0][0], y0 = rects[0][1], x1 = rects[0][2], y1 = rects[0][3];
             for (const auto& r : rects) {
                 x0 = std::min(x0, r[0]);

@@ -283,6 +283,191 @@ std::vector<float> fade_keep(Size size, const std::vector<std::pair<clean::Box, 
     return keep;
 }
 
+// Round Maru-pen dots placed evenly along the outer silhouette of a group's balloon + tail (`style.dash_style == "dots"`),
+// inset inward by `radius` so every dot renders as a complete 360-degree disc without D-shaped clipping or white fill halos.
+std::vector<clean::Contour> dotted_outline_contours(const std::vector<clean::Shape>& shapes, double radius, double pitch) {
+    std::vector<clean::Contour> dots;
+    if (!(radius > 0.25) || !(pitch > radius * 1.6)) return dots;
+    const std::vector<clean::Run> raw_runs = clean::edge_runs(shapes);
+    if (raw_runs.empty()) return dots;
+
+    // Chain open boundary pieces (body arc + tail sides + rounded joins) into unified oriented loops (inside on the right).
+    struct Piece {
+        clean::Contour pts;
+        bool closed = false;
+    };
+    std::vector<Piece> pieces;
+    pieces.reserve(raw_runs.size());
+    for (const clean::Run& r : raw_runs) {
+        Piece p;
+        for (const P& q : r.points) {
+            if (p.pts.empty() || clean::distance(p.pts.back(), q) > 1e-7) p.pts.push_back(q);
+        }
+        p.closed = r.closed;
+        if (p.closed && p.pts.size() > 2 && clean::distance(p.pts.front(), p.pts.back()) < 1e-7) p.pts.pop_back();
+        if (p.pts.size() < 2) continue;
+        if (r.shape >= 0 && static_cast<std::size_t>(r.shape) < shapes.size()) {
+            const clean::Shape& sh = shapes[static_cast<std::size_t>(r.shape)];
+            const bool backwards = (clean::shoelace(sh.points) < 0) != sh.cut;
+            if (backwards) std::reverse(p.pts.begin(), p.pts.end());
+        }
+        pieces.push_back(std::move(p));
+    }
+
+    const std::size_t m = pieces.size();
+    std::vector<std::size_t> next(m, m), prev(m, m);
+    for (std::size_t i = 0; i < m; ++i) {
+        if (pieces[i].closed) continue;
+        double best_d = 0.75;
+        std::size_t best_j = m;
+        for (std::size_t j = 0; j < m; ++j) {
+            if (pieces[j].closed || prev[j] != m) continue;
+            const double d = clean::distance(pieces[i].pts.back(), pieces[j].pts.front());
+            if (d <= best_d) {
+                best_d = d;
+                best_j = j;
+            }
+        }
+        if (best_j != m) {
+            next[i] = best_j;
+            prev[best_j] = i;
+        }
+    }
+
+    std::vector<Piece> loops;
+    std::vector<char> used(m, 0);
+    for (std::size_t i = 0; i < m; ++i) {
+        if (pieces[i].closed) {
+            used[i] = 1;
+            loops.push_back(std::move(pieces[i]));
+        }
+    }
+    const auto trace_chain = [&](std::size_t start) {
+        Piece ch;
+        std::size_t cur = start;
+        while (true) {
+            used[cur] = 1;
+            for (const P& q : pieces[cur].pts) {
+                if (ch.pts.empty() || clean::distance(ch.pts.back(), q) > 1e-6) ch.pts.push_back(q);
+            }
+            const std::size_t to = next[cur];
+            if (to == m) break;
+            if (to == start) {
+                ch.closed = true;
+                break;
+            }
+            if (used[to]) break;
+            cur = to;
+        }
+        if (ch.closed && ch.pts.size() > 2 && clean::distance(ch.pts.front(), ch.pts.back()) < 0.75) ch.pts.pop_back();
+        if (ch.pts.size() >= 2) loops.push_back(std::move(ch));
+    };
+    for (std::size_t i = 0; i < m; ++i) {
+        if (!used[i] && prev[i] == m) trace_chain(i);
+    }
+    for (std::size_t i = 0; i < m; ++i) {
+        if (!used[i]) trace_chain(i);
+    }
+
+    const auto unit_vec = [](P v) -> P {
+        const double len = std::hypot(v.x, v.y);
+        return len > 1e-9 ? P{v.x / len, v.y / len} : P{1.0, 0.0};
+    };
+    // Inside is on the right of oriented direction (dx, dy) in y-down screen coordinates -> inward normal is (-dy, dx).
+    const auto inward_of = [](P dir) -> P { return P{-dir.y, dir.x}; };
+
+    for (const Piece& loop : loops) {
+        const std::size_t n = loop.pts.size();
+        if (loop.closed && n >= 3) {
+            // Detect sharp apex vertices (such as a pointed tail tip, turn > ~95 degrees).
+            std::vector<std::size_t> corners;
+            for (std::size_t i = 0; i < n; ++i) {
+                const P prev_p = loop.pts[(i + n - 1) % n];
+                const P here = loop.pts[i];
+                const P next_p = loop.pts[(i + 1) % n];
+                if (clean::distance(prev_p, here) < 1e-5 || clean::distance(here, next_p) < 1e-5) continue;
+                const P d0 = unit_vec({here.x - prev_p.x, here.y - prev_p.y});
+                const P d1 = unit_vec({next_p.x - here.x, next_p.y - here.y});
+                if (d0.x * d1.x + d0.y * d1.y < -0.10) {
+                    if (corners.empty() || clean::distance(loop.pts[corners.back()], here) > pitch * 0.6) corners.push_back(i);
+                }
+            }
+            if (corners.empty()) {
+                // Smooth closed contour (e.g., pure oval): start at s = 0 (top center) so left/right mirror symmetry is exact.
+                const std::vector<double> lengths = clean::lengths_of(loop.pts);
+                const double total = lengths.back();
+                const std::int64_t count = std::max<std::int64_t>(8, core::py_round_int(total / pitch));
+                const double step = total / static_cast<double>(count);
+                for (std::int64_t k = 0; k < count; ++k) {
+                    const double s = step * static_cast<double>(k);
+                    const P on = clean::point_at(loop.pts, lengths, s);
+                    const P in = inward_of(clean::direction_at(loop.pts, lengths, s));
+                    dots.push_back(clean::circle({on.x + in.x * radius, on.y + in.y * radius}, radius));
+                }
+            } else {
+                // Contour with sharp tail tip(s): place a slightly tapered dot at each sharp apex and evenly space dots along spans.
+                for (std::size_t ci = 0; ci < corners.size(); ++ci) {
+                    const std::size_t start_idx = corners[ci];
+                    const std::size_t end_idx = corners[(ci + 1) % corners.size()];
+                    clean::Contour span;
+                    for (std::size_t idx = start_idx;; idx = (idx + 1) % n) {
+                        span.push_back(loop.pts[idx]);
+                        if (idx == end_idx && span.size() > 1) break;
+                    }
+                    // Place apex dot at start_idx, nudged slightly inward along the bisector.
+                    {
+                        const P prev_p = loop.pts[(start_idx + n - 1) % n];
+                        const P here = loop.pts[start_idx];
+                        const P next_p = loop.pts[(start_idx + 1) % n];
+                        const P in0 = inward_of(unit_vec({here.x - prev_p.x, here.y - prev_p.y}));
+                        const P in1 = inward_of(unit_vec({next_p.x - here.x, next_p.y - here.y}));
+                        const P bis = unit_vec({in0.x + in1.x, in0.y + in1.y});
+                        const double tip_r = std::max(0.75, radius * 0.84);
+                        dots.push_back(clean::circle({here.x + bis.x * tip_r * 0.85, here.y + bis.y * tip_r * 0.85}, tip_r));
+                    }
+                    std::vector<double> cum(span.size(), 0.0);
+                    for (std::size_t i = 0; i + 1 < span.size(); ++i) cum[i + 1] = cum[i] + clean::distance(span[i], span[i + 1]);
+                    const double span_len = cum.back();
+                    const std::int64_t count = std::max<std::int64_t>(2, core::py_round_int(span_len / pitch));
+                    const double step = span_len / static_cast<double>(count);
+                    for (std::int64_t k = 1; k < count; ++k) {
+                        const double s = step * static_cast<double>(k);
+                        auto it = std::upper_bound(cum.begin(), cum.end(), s);
+                        std::size_t seg = it == cum.begin() ? 0 : static_cast<std::size_t>(it - cum.begin() - 1);
+                        if (seg + 1 >= span.size()) seg = span.size() - 2;
+                        const double seg_len = std::max(1e-9, cum[seg + 1] - cum[seg]);
+                        const double t = std::clamp((s - cum[seg]) / seg_len, 0.0, 1.0);
+                        const P on{span[seg].x + (span[seg + 1].x - span[seg].x) * t, span[seg].y + (span[seg + 1].y - span[seg].y) * t};
+                        const P in = inward_of(unit_vec({span[seg + 1].x - span[seg].x, span[seg + 1].y - span[seg].y}));
+                        const double near_tip = std::min(s, span_len - s);
+                        const double dot_r = near_tip < step * 1.15 ? std::max(0.8, radius * 0.90) : radius;
+                        dots.push_back(clean::circle({on.x + in.x * dot_r, on.y + in.y * dot_r}, dot_r));
+                    }
+                }
+            }
+        } else if (n >= 2) {
+            std::vector<double> cum(n, 0.0);
+            for (std::size_t i = 0; i + 1 < n; ++i) cum[i + 1] = cum[i] + clean::distance(loop.pts[i], loop.pts[i + 1]);
+            const double span_len = cum.back();
+            const std::int64_t count = std::max<std::int64_t>(1, core::py_round_int(span_len / pitch));
+            const double step = span_len / static_cast<double>(count);
+            for (std::int64_t k = 0; k <= count; ++k) {
+                const double s = std::min(span_len, step * static_cast<double>(k));
+                auto it = std::upper_bound(cum.begin(), cum.end(), s);
+                std::size_t seg = it == cum.begin() ? 0 : static_cast<std::size_t>(it - cum.begin() - 1);
+                if (seg + 1 >= n) seg = n - 2;
+                const double seg_len = std::max(1e-9, cum[seg + 1] - cum[seg]);
+                const double t = std::clamp((s - cum[seg]) / seg_len, 0.0, 1.0);
+                const P on{loop.pts[seg].x + (loop.pts[seg + 1].x - loop.pts[seg].x) * t,
+                           loop.pts[seg].y + (loop.pts[seg + 1].y - loop.pts[seg].y) * t};
+                const P in = inward_of(unit_vec({loop.pts[seg + 1].x - loop.pts[seg].x, loop.pts[seg + 1].y - loop.pts[seg].y}));
+                dots.push_back(clean::circle({on.x + in.x * radius, on.y + in.y * radius}, radius));
+            }
+        }
+    }
+    return dots;
+}
+
 // _dotted_edge(boxes, width): round dots along each box's edge, about three line-widths apart.
 std::vector<clean::Contour> dotted_edge(const std::vector<clean::Box>& boxes, double width) {
     std::vector<clean::Contour> dots;
@@ -995,10 +1180,14 @@ Built build_shapes(const std::vector<const core::StoryLine*>& lines, const std::
         const double shortest = core::py_min(box.x1 - box.x0, box.y1 - box.y0);
         const Json* kind_value = core::dict_get(tail, "kind");
         const std::string tail_style = core::py_str(kind_value != nullptr && core::py_truthy(*kind_value) ? *kind_value : Json("wedge"));
-        // (a slim tail: where it leaves the balloon, a little over a fifth of the balloon's narrow side)
+        // (a slim tail: where it leaves the balloon, a little over a fifth of the balloon's narrow side, or style.tail_width_mm)
+        const Json line_st = style_of(*line);
+        const Json& style_tail_w = at(line_st, "tail_width_mm");
         const Json* width_value = core::dict_get(tail, "width_mm");
         const double base = width_value != nullptr && core::py_truthy(*width_value)
                                 ? static_cast<double>(px(core::to_float(core::subscript(tail, "width_mm")), dpi))
+                            : (style_tail_w.is_number() && core::to_float(style_tail_w) > 0.0)
+                                ? static_cast<double>(px(core::to_float(style_tail_w), dpi))
                                 : core::py_max(4.0, shortest * (tail_style == "wedge" ? 0.22 : 0.2));
         const Json* vias = core::dict_get(tail, "vias");
         const bool bent = vias != nullptr && core::py_truthy(*vias);
@@ -1079,16 +1268,22 @@ Masks shape_masks(const std::vector<const core::StoryLine*>& lines, const std::v
     // their coverage: the fill is their union; the line, what lies within its width of the union's edge
     const clean::Plane fill = clean::fill_plane(shapes, size.width, size.height);
     const std::size_t count = fill.values.size();
-    const bool dashes = kind == "whisper" || core::py_truthy(at(st, "dash_mm"));
+    const std::string dash_mode = at(st, "dash_style").is_string() ? at(st, "dash_style").get<std::string>() : std::string();
+    const bool dot_outline = dash_mode == "dots";
+    const bool round_dashes = dash_mode == "round";
+    const bool dashes = !dot_outline && (kind == "whisper" || round_dashes || core::py_truthy(at(st, "dash_mm")));
+    const bool cap_round = !dashes || round_dashes;
     std::vector<clean::Run> runs;
     if (dashes) {  // (dashes of one length all the way round, none cut short where the outline closes)
-        const double on = core::py_max(width, mm_px(at(st, "dash_mm"), dpi, 1.1 / 25.4 * dpi));
-        runs = clean::edge_runs(clean::dashed(shapes, on, core::py_max(width * 1.2, on * 0.6)));
+        const double default_on = round_dashes ? (0.62 / 25.4 * dpi) : (1.1 / 25.4 * dpi);
+        const double on = core::py_max(width, mm_px(at(st, "dash_mm"), dpi, default_on));
+        const double off = round_dashes ? core::py_max(width * 1.6, on * 1.05) : core::py_max(width * 1.2, on * 0.6);
+        runs = clean::edge_runs(clean::dashed(shapes, on, off));
     } else {
         runs = clean::edge_runs(shapes);
     }
     const auto within = [&](double reach) {
-        clean::Plane plane = clean::ribbon_plane(runs, reach, size.width, size.height, !dashes);
+        clean::Plane plane = clean::ribbon_plane(runs, reach, size.width, size.height, cap_round);
         times(plane.values, fill.values);
         return plane;
     };
@@ -1098,8 +1293,10 @@ Masks shape_masks(const std::vector<const core::StoryLine*>& lines, const std::v
     if (dripping) {
         body_shapes.assign(shapes.begin(), shapes.begin() + static_cast<std::ptrdiff_t>(built.drips_from));
         if (dashes) {
-            const double on = core::py_max(width, mm_px(at(st, "dash_mm"), dpi, 1.1 / 25.4 * dpi));
-            body_runs = clean::edge_runs(clean::dashed(body_shapes, on, core::py_max(width * 1.2, on * 0.6)));
+            const double default_on = round_dashes ? (0.62 / 25.4 * dpi) : (1.1 / 25.4 * dpi);
+            const double on = core::py_max(width, mm_px(at(st, "dash_mm"), dpi, default_on));
+            const double off = round_dashes ? core::py_max(width * 1.6, on * 1.05) : core::py_max(width * 1.2, on * 0.6);
+            body_runs = clean::edge_runs(clean::dashed(body_shapes, on, off));
         } else {
             body_runs = clean::edge_runs(body_shapes);
         }
@@ -1115,7 +1312,12 @@ Masks shape_masks(const std::vector<const core::StoryLine*>& lines, const std::v
     std::vector<float> band(count, 0.0f);
     std::vector<float> inner = fill.values;  // (the fill inside the line: kept solid under a fading tail)
     if (width > 0) {
-        if (const std::optional<clean::Pen> pen = pen_of(st, kind, width, dpi)) {
+        if (dot_outline) {
+            const double border_mm_val = at(st, "border_mm").is_number() ? core::to_float(at(st, "border_mm")) : 0.24;
+            const double dot_r = core::py_max(0.85, std::clamp(border_mm_val * 0.86, 0.16, 0.65) / 25.4 * dpi);
+            const double pitch = core::py_max(dot_r * 3.6, mm_px(at(st, "dash_mm"), dpi, 1.18 / 25.4 * dpi));
+            band = clean::union_plane(dotted_outline_contours(dripping ? body_shapes : shapes, dot_r, pitch), size.width, size.height).values;
+        } else if (const std::optional<clean::Pen> pen = pen_of(st, kind, width, dpi)) {
             // (fukidashi@2: the pen's line — its width swelling on one side, its strokes thinning toward their ends; a
             // dashed outline keeps its dashes and takes the swell alone)
             clean::Pen with = *pen;
@@ -1130,7 +1332,7 @@ Masks shape_masks(const std::vector<const core::StoryLine*>& lines, const std::v
         const float* const filled = fill.values.data();
         const float* const line = band.data();
         float* const in = inner.data();
-        for (std::size_t i = 0; i < count; ++i) in[i] = filled[i] - line[i];
+        for (std::size_t i = 0; i < count; ++i) in[i] = std::max(0.0f, filled[i] - line[i]);
     }
     const auto lighter = [&](const std::vector<float>& more) {
         float* const line = band.data();
@@ -1151,6 +1353,9 @@ Masks shape_masks(const std::vector<const core::StoryLine*>& lines, const std::v
         }
     }
     std::vector<float> cover = fill.values;
+    if (dot_outline) {
+        for (std::size_t i = 0; i < count; ++i) cover[i] = std::max(cover[i], band[i]);
+    }
     if (!fades.empty()) {  // 消えるしっぽ: its outline and fill thin away toward the tip
         const std::vector<float> keep = fade_keep(size, fades);
         for (std::size_t i = 0; i < count; ++i) {

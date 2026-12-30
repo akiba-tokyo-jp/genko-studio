@@ -151,22 +151,53 @@ std::optional<std::pair<Box, bool>> joined_spot(const Box& prev, std::array<doub
     return std::nullopt;
 }
 
-bool obvious(const Box& box, const Figure& speaker, const std::vector<Figure>& figs) {
+bool obvious(const Box& box, const Figure& speaker, const std::vector<Figure>& figs, bool airy = false) {
     std::vector<const Figure*> others;
     for (const Figure& f : figs) {
         if (&f != &speaker) others.push_back(&f);
     }
     if (others.empty()) return false;
     const double near = gap(box, head_of(speaker));
-    return near <= 3.0 && std::all_of(others.begin(), others.end(), [&](const Figure* f) { return gap(box, head_of(*f)) >= core::py_max(12.0, near + 10.0); });
+    const double close_mm = airy ? 1.5 : 3.0;
+    return near <= close_mm &&
+           std::all_of(others.begin(), others.end(), [&](const Figure* f) { return gap(box, head_of(*f)) >= core::py_max(12.0, near + 10.0); });
 }
 
-std::optional<std::array<double, 2>> tail_of(const Box& box, const std::string& balloon, const Json& speaker_id, const std::vector<Figure>& figs) {
+std::optional<std::array<double, 2>> tail_of(const Box& box, const std::string& balloon, const Json& speaker_id, const std::vector<Figure>& figs,
+                                             bool airy = false) {
     if (in(balloon, {"narration", "sfx", "aside", "none", "dotted_box", "tone_box", "fancy_box"}) || !core::py_truthy(speaker_id)) return std::nullopt;
     const auto fig = std::find_if(figs.begin(), figs.end(), [&](const Figure& f) { return core::py_equals(f.char_id, speaker_id); });
     if (fig == figs.end()) return std::nullopt;
-    if (!in(balloon, {"thought", "shout", "electric"}) && obvious(box, *fig, figs)) return std::nullopt;
+    if (!in(balloon, {"thought", "shout", "electric"}) && obvious(box, *fig, figs, airy)) return std::nullopt;
     return tail_to(box, head_of(*fig), balloon);
+}
+
+std::optional<Json> offpanel_inward_tail(const Box& box, const Box& rect, const std::string& balloon, const Json& speaker_id,
+                                         const std::vector<Figure>& figs) {
+    if (!in(balloon, {"speech", "rounded", "capsule"}) || !core::py_truthy(speaker_id) || figs.empty()) return std::nullopt;
+    const auto fig = std::find_if(figs.begin(), figs.end(), [&](const Figure& f) { return core::py_equals(f.char_id, speaker_id); });
+    if (fig != figs.end()) return std::nullopt;  // speaker is on-panel
+    const auto [x, y, w, h] = box;
+    if (w < 12.0 || h < 14.0) return std::nullopt;
+    const double cx = x + w * 0.5;
+    const double cy = y + h * 0.5;
+    // Place the inward notch (裏ツノ) on the outer off-screen shoulder away from the nearest on-panel listener,
+    // angled onto the lower/upper diagonal shoulder where vertical diamond-broken text leaves generous white space.
+    double listener_cx = rect[0] + rect[2] * 0.5;
+    for (const Figure& f : figs) listener_cx = head_of(f)[0] + head_of(f)[2] * 0.5;
+    const double side_sign = (cx >= listener_cx) ? 1.0 : -1.0;
+    const double vert_sign = (cy <= rect[1] + rect[3] * 0.55) ? 0.42 : -0.42;
+    const double norm = std::hypot(side_sign, vert_sign);
+    const double ux = side_sign / norm;
+    const double uy = vert_sign / norm;
+    const double rx = std::max(1.0, w * 0.5);
+    const double ry = std::max(1.0, h * 0.5);
+    const double edge = 1.0 / std::max(1e-6, std::hypot(ux / rx, uy / ry));
+    const double depth = std::clamp(std::min(w, h) * 0.13, 3.0, 3.8);
+    const double tip_r = std::max(1.0, edge - depth);
+    return Json::array({Json::object({{"to", Json::array({core::py_round(cx + ux * tip_r, 2), core::py_round(cy + uy * tip_r, 2)})},
+                                      {"kind", "inward"},
+                                      {"width_mm", 3.1}})});
 }
 
 std::vector<std::string> strings_of(const Json& value) {
@@ -362,40 +393,13 @@ std::vector<std::string> diamond_breaks(const std::string& raw, std::size_t targ
     if (n == 0) return {};
     if (n <= 6 && target_cols < 2) return {flat};
 
-    std::size_t cols = target_cols;
-    if (cols < 2) {
-        cols = n <= 13 ? 2 : n <= 23 ? 3 : n <= 34 ? 4 : 5;
+    std::size_t base_cols = target_cols;
+    if (base_cols < 2) {
+        base_cols = n <= 13 ? 2 : n <= 23 ? 3 : n <= 34 ? 4 : 5;
     }
-    cols = std::max(cols, (n + 13) / 14);  // keep every column within kMaxColumnChars (14)
-    cols = std::min(cols, std::max<std::size_t>(1, n / 2));
-    if (cols <= 1) return {flat};
-
-    // Diamond profile weights: shorter outer columns, fuller middle column(s) to match oval contour curvature.
-    std::vector<double> weights(cols, 1.0 / static_cast<double>(cols));
-    if (cols == 2) {
-        weights = {0.46, 0.54};
-    } else if (cols == 3) {
-        weights = {0.27, 0.46, 0.27};
-    } else if (cols == 4) {
-        weights = {0.20, 0.30, 0.30, 0.20};
-    } else {
-        double sum = 0.0;
-        for (std::size_t c = 0; c < cols; ++c) {
-            const double t = static_cast<double>(c) / static_cast<double>(cols - 1);
-            weights[c] = 0.55 + 0.45 * std::sin(t * 3.14159265358979323846);
-            sum += weights[c];
-        }
-        for (double& w : weights) w /= sum;
-    }
-
-    std::vector<double> ideal_cum(cols + 1, 0.0);
-    for (std::size_t c = 0; c < cols; ++c) ideal_cum[c + 1] = ideal_cum[c] + weights[c] * static_cast<double>(n);
-
-    // DP: dp[c][i] = min cost to place `c` columns covering chars[0..i).
-    constexpr double kInf = 1e18;
-    std::vector<std::vector<double>> dp(cols + 1, std::vector<double>(n + 1, kInf));
-    std::vector<std::vector<std::size_t>> prev(cols + 1, std::vector<std::size_t>(n + 1, 0));
-    dp[0][0] = 0.0;
+    base_cols = std::max(base_cols, (n + 13) / 14);  // keep every column within kMaxColumnChars (14)
+    base_cols = std::min(base_cols, std::max<std::size_t>(1, n / 2));
+    if (base_cols <= 1) return {flat};
 
     auto cut_penalty = [&](std::size_t i) -> double {
         if (i == 0 || i >= n) return 0.0;
@@ -410,38 +414,100 @@ std::vector<std::string> diamond_breaks(const std::string& raw, std::size_t targ
         return pen;
     };
 
-    for (std::size_t c = 1; c <= cols; ++c) {
-        const double ideal_len = weights[c - 1] * static_cast<double>(n);
-        for (std::size_t i = c * 2; i <= n; ++i) {
-            for (std::size_t j = (c - 1) * 2; j < i; ++j) {
-                if (dp[c - 1][j] >= kInf * 0.5) continue;
-                const std::size_t seg_len = i - j;
-                double cost = dp[c - 1][j];
-                if (seg_len < 2) cost += 200.0;   // never emit 1-char orphan columns
-                if (seg_len > 14) cost += 250.0;  // keep within lint::kMaxColumnChars (14)
-                const double diff_len = static_cast<double>(seg_len) - ideal_len;
-                const double diff_pos = static_cast<double>(i) - ideal_cum[c];
-                cost += diff_len * diff_len * 1.15 + diff_pos * diff_pos * 0.45;
-                if (i < n) cost += cut_penalty(i);
-                if (cost < dp[c][i]) {
-                    dp[c][i] = cost;
-                    prev[c][i] = j;
+    auto solve_for_cols = [&](std::size_t cols, double& out_score) -> std::vector<std::string> {
+        std::vector<double> weights(cols, 1.0 / static_cast<double>(cols));
+        if (cols == 2) {
+            weights = {0.46, 0.54};
+        } else if (cols == 3) {
+            weights = {0.27, 0.46, 0.27};
+        } else if (cols == 4) {
+            weights = {0.20, 0.30, 0.30, 0.20};
+        } else {
+            double sum = 0.0;
+            for (std::size_t c = 0; c < cols; ++c) {
+                const double t = static_cast<double>(c) / static_cast<double>(cols - 1);
+                weights[c] = 0.55 + 0.45 * std::sin(t * 3.14159265358979323846);
+                sum += weights[c];
+            }
+            for (double& w : weights) w /= sum;
+        }
+
+        std::vector<double> ideal_cum(cols + 1, 0.0);
+        for (std::size_t c = 0; c < cols; ++c) ideal_cum[c + 1] = ideal_cum[c] + weights[c] * static_cast<double>(n);
+
+        constexpr double kInf = 1e18;
+        std::vector<std::vector<double>> dp(cols + 1, std::vector<double>(n + 1, kInf));
+        std::vector<std::vector<std::size_t>> prev(cols + 1, std::vector<std::size_t>(n + 1, 0));
+        dp[0][0] = 0.0;
+
+        for (std::size_t c = 1; c <= cols; ++c) {
+            const double ideal_len = weights[c - 1] * static_cast<double>(n);
+            const bool is_outer = (cols >= 3) && (c == 1 || c == cols);
+            for (std::size_t i = c * 2; i <= n; ++i) {
+                for (std::size_t j = (c - 1) * 2; j < i; ++j) {
+                    if (dp[c - 1][j] >= kInf * 0.5) continue;
+                    const std::size_t seg_len = i - j;
+                    double cost = dp[c - 1][j];
+                    if (seg_len < 2) cost += 200.0;   // never emit 1-char orphan columns
+                    if (seg_len > 14) cost += 250.0;  // keep within lint::kMaxColumnChars (14)
+                    const double diff_len = static_cast<double>(seg_len) - ideal_len;
+                    const double diff_pos = static_cast<double>(i) - ideal_cum[c];
+                    // Penalize outer columns bulging past ideal_len much harder so outer columns stay shorter than middle!
+                    const double len_weight = (is_outer && diff_len > 0.3) ? 2.65 : 1.15;
+                    cost += diff_len * diff_len * len_weight + diff_pos * diff_pos * 0.45;
+                    if (i < n) cost += cut_penalty(i);
+                    if (cost < dp[c][i]) {
+                        dp[c][i] = cost;
+                        prev[c][i] = j;
+                    }
                 }
             }
         }
+        if (dp[cols][n] >= kInf * 0.5) {
+            out_score = kInf;
+            return {};
+        }
+        std::vector<std::size_t> bounds(cols + 1, 0);
+        bounds[cols] = n;
+        for (std::size_t c = cols; c >= 1; --c) bounds[c - 1] = prev[c][bounds[c]];
+
+        std::vector<std::string> res;
+        res.reserve(cols);
+        std::vector<std::size_t> lens;
+        lens.reserve(cols);
+        for (std::size_t c = 0; c < cols; ++c) {
+            std::string col;
+            for (std::size_t k = bounds[c]; k < bounds[c + 1]; ++k) col += chars[k];
+            if (!col.empty()) {
+                lens.push_back(bounds[c + 1] - bounds[c]);
+                res.push_back(std::move(col));
+            }
+        }
+        out_score = dp[cols][n];
+        // Extra non-diamond shape penalty if an outer column is strictly longer than all middle columns.
+        if (lens.size() >= 3) {
+            std::size_t max_mid = 0;
+            for (std::size_t m = 1; m + 1 < lens.size(); ++m) max_mid = std::max(max_mid, lens[m]);
+            if (lens.front() > max_mid) out_score += static_cast<double>(lens.front() - max_mid) * 7.5;
+            if (lens.back() > max_mid) out_score += static_cast<double>(lens.back() - max_mid) * 7.5;
+        }
+        return res;
+    };
+
+    double best_score = 1e18;
+    std::vector<std::string> out = solve_for_cols(base_cols, best_score);
+    bool outer_bulge = false;
+    if (out.size() >= 3) {
+        std::size_t max_mid = 0;
+        for (std::size_t m = 1; m + 1 < out.size(); ++m) max_mid = std::max(max_mid, text::length(out[m]));
+        outer_bulge = text::length(out.front()) > max_mid || text::length(out.back()) > max_mid;
     }
-
-    if (dp[cols][n] >= kInf * 0.5) return {flat};
-    std::vector<std::size_t> bounds(cols + 1, 0);
-    bounds[cols] = n;
-    for (std::size_t c = cols; c >= 1; --c) bounds[c - 1] = prev[c][bounds[c]];
-
-    std::vector<std::string> out;
-    out.reserve(cols);
-    for (std::size_t c = 0; c < cols; ++c) {
-        std::string col;
-        for (std::size_t k = bounds[c]; k < bounds[c + 1]; ++k) col += chars[k];
-        if (!col.empty()) out.push_back(std::move(col));
+    if ((target_cols == 0 || outer_bulge) && n >= 13 && base_cols + 1 <= std::min<std::size_t>(5, n / 2)) {
+        double alt_score = 1e18;
+        std::vector<std::string> alt = solve_for_cols(base_cols + 1, alt_score);
+        if (!alt.empty() && alt_score + 2.5 < best_score) {
+            out = std::move(alt);
+        }
     }
     return out.empty() ? std::vector<std::string>{flat} : out;
 }
@@ -477,7 +543,7 @@ Json auto_tcy_runs(const std::string& text, const Json& existing_runs) {
 Json looks(const Json& bible) {
     Json out = Json::object();
     out["shout"] = Json::object({{"scale", 1.3}, {"weight", "bold"}});
-    out["whisper"] = Json::object({{"scale", 0.8}});
+    out["whisper"] = Json::object({{"scale", 0.8}, {"dash_style", "dots"}, {"border_mm", 0.24}, {"tail_width_mm", 3.0}});
     out["aside"] = Json::object({{"font", "hand"}, {"scale", 0.8}, {"weight", "bold"}});
     const Json lettering = core::py_or(core::py_get(core::py_or(bible, Json::object()), "lettering"), Json::object());
     for (const auto& [kind, look] : lettering.items()) {
@@ -497,7 +563,8 @@ Json look_style(const Json& look, const std::string& balloon) {
     if (core::truthy_at(look, "weight") && !(look["weight"].is_string() && look["weight"] == "normal")) style["weight"] = core::py_str(look["weight"]);
     const double scale = core::to_float(core::py_or(core::py_get(look, "scale"), Json(1.0)));
     if (balloon != "sfx" && std::abs(scale - 1.0) > 1e-3) style["size_mm"] = core::py_round(kEmMm * scale, 2);
-    for (const char* key : {"pen_swell", "pen_taper", "pen_strokes", "pen_angle"}) {
+    for (const char* key :
+         {"pen_swell", "pen_taper", "pen_strokes", "pen_angle", "padding_em", "align", "auto_shrink", "border_mm", "dash_style", "tail_width_mm"}) {
         const Json val = core::py_get(look, key);
         if (!val.is_null()) style[key] = val;
     }
@@ -540,8 +607,9 @@ std::array<double, 2> block_size(const std::vector<std::string>& breaks, double 
 // fukidashi@2: a symbol's box round a block of words (measure_styled) — of the shapes the symbol reads at (w / h from
 // `narrow` to `flat`, thirteen of them), the smallest that holds the block with the fit's pad in the room the symbol
 // leaves its letters, 2% to spare for the steps the renderer's fit moves them by.
-std::array<double, 2> symbol_box(const std::string& kind, double text_w, double text_h, double em, int points, double inner) {
-    const double fit = em * kFitPad;
+std::array<double, 2> symbol_box(const std::string& kind, double text_w, double text_h, double em, int points, double inner,
+                                 double fit_pad = kFitPad) {
+    const double fit = em * fit_pad;
     const double block_a = (text_w + 2 * fit) / 2;
     const double block_b = (text_h + 2 * fit) / 2;
     const int n = points != 0 ? std::clamp(points, 4, 12) : (kind == "flower" ? 6 : 5);
@@ -642,16 +710,123 @@ std::array<double, 2> measure_styled(const std::vector<std::string>& breaks, con
         if (found == style.end() || !found->is_number()) return 0.0;
         return found->is_number_integer() ? static_cast<double>(found->get<std::int64_t>()) : found->get<double>();
     };
+    const bool has_pad = style.is_object() && style.contains("padding_em") && style["padding_em"].is_number();
+    const bool has_align = style.is_object() && style.contains("align") && style["align"].is_string();
+    const double fit_pad = has_pad ? std::clamp(number("padding_em"), 0.05, 1.5) : kFitPad;
+    const std::string align = has_align ? style["align"].get<std::string>() : std::string("top");
+
     std::array<double, 2> box{0.0, 0.0};
     if (core::is_symbol(balloon)) {
         const double points = number("points");
         const double depth = number("spike_depth");
         const auto [text_w, text_h] = block_size(breaks, em);
         box = symbol_box(balloon, text_w, text_h, em, points >= 4 && points <= 12 ? static_cast<int>(points) : 0,
-                         depth > 0 ? 1 - core::py_max(0.05, core::py_min(0.6, depth)) : 0.0);
-    } else {
+                         depth > 0 ? 1 - core::py_max(0.05, core::py_min(0.6, depth)) : 0.0, fit_pad);
+    } else if (!has_pad && !has_align) {
         const double sides = number("sides");
         box = measure(breaks, balloon, em, sides >= 5 && sides <= 12 ? static_cast<int>(sides) : 0);
+    } else {
+        std::vector<std::string> cols;
+        for (const std::string& b : breaks) {
+            if (!b.empty()) cols.push_back(b);
+        }
+        if (cols.empty()) cols.push_back(" ");
+        std::size_t longest = 0;
+        for (const std::string& col : cols) longest = std::max(longest, text::length(col));
+        const double count = static_cast<double>(cols.size());
+        if (balloon == "sfx") {
+            box = {kSfxEmMm * count, kSfxEmMm * static_cast<double>(longest)};
+        } else {
+            const double text_w = em * count + em * kLeading * (count - 1);
+            const double text_h = em * static_cast<double>(longest);
+            if (ellipse_kind(balloon) || spiked(balloon)) {
+                std::vector<std::array<double, 4>> rects;
+                rects.reserve(cols.size());
+                for (std::size_t i = 0; i < cols.size(); ++i) {
+                    const double x1 = text_w - static_cast<double>(i) * em * (1 + kLeading);
+                    const double col_h = em * static_cast<double>(std::max<std::size_t>(1, text::length(cols[i])));
+                    const double y0 = align == "center" ? (text_h - col_h) * 0.5 : align == "bottom" ? (text_h - col_h) : 0.0;
+                    rects.push_back({x1 - em, y0, x1, y0 + col_h});
+                }
+                const auto legacy_oval = ellipse_around(block_points(rects, em * kFitPad), hug_power(balloon));
+                const double keep = hug_keep(balloon, spiked(balloon));
+                box = {legacy_oval[0] / keep, legacy_oval[1] / keep};
+                if (spiked(balloon)) {
+                    const auto shout_oval = ellipse_around(block_points(rects, em * fit_pad), 2.0);
+                    box = {shout_oval[0] / keep, shout_oval[1] / keep};
+                } else if (fit_pad > kFitPad + 1e-6) {
+                    const double min_ratio = (balloon == "whisper") ? 0.46 : 0.40;
+                    std::array<double, 4> best_oval{0.0, 0.0, 0.0, 0.0};
+                    const auto pts = block_points(rects, em * fit_pad);
+                    double min_x = pts[0][0], max_x = pts[0][0], min_y = pts[0][1], max_y = pts[0][1];
+                    for (const auto& pt : pts) {
+                        min_x = std::min(min_x, pt[0]), max_x = std::max(max_x, pt[0]);
+                        min_y = std::min(min_y, pt[1]), max_y = std::max(max_y, pt[1]);
+                    }
+                    const double sx = (max_x - min_x) != 0 ? (max_x - min_x) : 1.0;
+                    const double sy = (max_y - min_y) != 0 ? (max_y - min_y) : 1.0;
+                    bool have_o = false;
+                    double best_a = 0.0;
+                    std::array<double, 2> ctr{0.0, 0.0}, best_c{0.0, 0.0};
+                    for (const double stp : {0.18, 0.05}) {
+                        const auto xs = linspace9(sx * stp);
+                        const auto ys = linspace9(sy * stp);
+                        std::vector<std::array<double, 2>> offs;
+                        for (int r = 0; r < 9; ++r) {
+                            for (int c = 0; c < 9; ++c) offs.push_back({ctr[0] + xs[c], ctr[1] + ys[r]});
+                        }
+                        for (const double ratio : kRatios) {
+                            if (ratio < min_ratio - 1e-9) continue;
+                            std::size_t k = 0;
+                            double least = 0.0;
+                            for (std::size_t o = 0; o < offs.size(); ++o) {
+                                double need = -std::numeric_limits<double>::infinity();
+                                for (const auto& pt : pts) {
+                                    const double d = power((pt[0] - offs[o][0]) / ratio, 2.0) + power(pt[1] - offs[o][1], 2.0);
+                                    need = std::max(need, d);
+                                }
+                                if (o == 0 || need < least) {
+                                    least = need;
+                                    k = o;
+                                }
+                            }
+                            const double b = std::sqrt(std::max(0.0, least));
+                            const double area = ratio * b * b;
+                            if (!have_o || area < best_a) {
+                                have_o = true;
+                                best_a = area;
+                                best_oval = {2.0 * ratio * b, 2.0 * b, offs[k][0], offs[k][1]};
+                                best_c = offs[k];
+                            }
+                        }
+                        ctr = best_c;
+                    }
+                    if (have_o) box = {best_oval[0] * 1.015, best_oval[1] * 1.015};
+                }
+            } else if (balloon == "capsule") {
+                const double fit = em * fit_pad;
+                const double narrow = core::py_min(text_w, text_h);
+                const double longer = core::py_max(text_w, text_h);
+                const double radius = narrow / 2 + fit + em * 0.3;
+                const double corner = narrow / 2 + fit;
+                const double into = std::sqrt(std::max(0.0, radius * radius - corner * corner));
+                const double length = core::py_max(2 * radius, longer + 2 * fit + 2 * (radius - into));
+                box = text_w <= text_h ? std::array<double, 2>{2 * radius, length} : std::array<double, 2>{length, 2 * radius};
+            } else if (balloon == "polygon") {
+                const double sides = number("sides");
+                const double fit = em * fit_pad;
+                const double grow = polygon_room(sides >= 5 && sides <= 12 ? static_cast<int>(sides) : 0);
+                box = {(text_w + 2 * fit) * grow, (text_h + 2 * fit) * grow};
+            } else {
+                double pad = in(balloon, {"none", "aside"}) ? 0.0 : std::max(em / 4, em * fit_pad);
+                if (in(balloon, {"dotted_box", "tone_box", "fancy_box"})) pad = std::max(em * 0.75, em * fit_pad * 1.35);
+                if (balloon == "electric") {
+                    box = {(text_w + 2 * pad) / 0.76, (text_h + 2 * pad) / 0.76};
+                } else {
+                    box = {text_w + 2 * pad, text_h + 2 * pad};
+                }
+            }
+        }
     }
     // (the drips run below the body: the box that much taller — core::drip_reach takes them off again, up to 0.6 of the
     // box's height)
@@ -870,8 +1045,8 @@ std::optional<std::array<double, 2>> tail_to(const Box& box, const Box& head, co
     if (dist < 1e-6) return std::nullopt;
     const double ux = dx / dist;
     const double uy = dy / dist;
-    // Measure from the balloon's actual drawn superellipse/capsule wall (`L_p`), not an inscribed L2 ellipse.
-    const double p = (balloon == "capsule" || balloon == "rounded") ? 3.2 : hug_power(balloon);
+    // Measure from the balloon's actual drawn contour: true L2 ellipse (p = 2.0) for ovals, superellipse (3.2) for capsule/rounded.
+    const double p = (balloon == "capsule" || balloon == "rounded") ? 3.2 : 2.0;
     const double keep = balloon == "shout" ? hug_keep(balloon, spiked(balloon)) : 1.0;
     const double a = core::py_max(1.0, (w / 2) * keep);
     const double b = core::py_max(1.0, (h / 2) * keep);
@@ -890,25 +1065,34 @@ std::optional<std::array<double, 2>> tail_to(const Box& box, const Box& head, co
     }
     double tx = sx + dx * enter;
     double ty = sy + dy * enter;
-    if (x <= tx && tx <= x + w && y <= ty && ty <= y + h) {  // (the head is right against the balloon: a short point, never entering head)
-        double face = dist;
-        for (int i = 0; i <= 400; ++i) {
-            const double t = static_cast<double>(i) / 400;
-            const double px = sx + dx * t;
-            const double py = sy + dy * t;
-            if (hx <= px && px <= hx + hw && hy <= py && py <= hy + hh) {
-                face = t * dist;
-                break;
-            }
+    double face = dist;
+    for (int i = 0; i <= 400; ++i) {
+        const double t = static_cast<double>(i) / 400;
+        const double px = sx + dx * t;
+        const double py = sy + dy * t;
+        if (hx <= px && px <= hx + hw && hy <= py && py <= hy + hh) {
+            face = t * dist;
+            break;
         }
-        const double reach = core::py_max(edge + 0.4, core::py_min(edge + 2.8, face - 0.6));
+    }
+    if (x <= tx && tx <= x + w && y <= ty && ty <= y + h) {  // (the head is right against the balloon: a short point, never entering head)
+        const double reach = core::py_max(edge + 0.4, core::py_min(edge + 3.2, face - 0.6));
         return std::array<double, 2>{sx + ux * reach, sy + uy * reach};
     }
-    const double reach = std::pow(std::pow(tx - sx, 2) + std::pow(ty - sy, 2), 0.5);
-    // When the balloon sits near its speaker (`reach - edge <= 14 mm`), let the tail reach `grown` (`stop` mm short of head).
-    // When the balloon is far across a wide panel (`reach - edge > 14 mm`), clamp protrusion to a clean 5..10.5 mm commercial pointer.
-    if (reach - edge > 14.0) {
-        const double past = std::clamp(core::py_min(w, h) * 0.32, 5.0, 10.5);
+    double reach = std::pow(std::pow(tx - sx, 2) + std::pow(ty - sy, 2), 0.5);
+    // Avoid invisible < 3.4 mm nubs whenever there is clear room before the speaker's head.
+    if (reach < edge + 3.4 && face > edge + 4.2) {
+        reach = std::min(face - 0.8, edge + 3.8);
+        tx = sx + ux * reach;
+        ty = sy + uy * reach;
+    }
+    // Modern Japanese manga short pointer: when the balloon sits right beside its speaker (`reach - edge <= 8.0 mm`),
+    // point cleanly just short of the face; when the speaker is farther away (`> 8.0 mm`), clamp protrusion to a crisp
+    // 3.8..5.6 mm pointer (5.5..8.5 mm for thought bubble trails) so tails never stretch like long needles across panels.
+    const double close_limit = balloon == "thought" ? 11.0 : 8.0;
+    if (reach - edge > close_limit) {
+        const double past = balloon == "thought" ? std::clamp(core::py_min(w, h) * 0.28, 5.5, 8.5)
+                                                 : std::clamp(core::py_min(w, h) * 0.19, 3.8, 5.6);
         const double longest = edge + past;
         if (reach > longest) {
             tx = sx + ux * longest;
@@ -1029,6 +1213,21 @@ std::pair<std::vector<BalloonPlacement>, std::vector<studio::Issue>> place_page(
                 }
                 if (!clean_ft.empty()) style["fill_tone"] = std::move(clean_ft);
             }
+            if (const Json pem = core::py_get(line, "padding_em"); !pem.is_null() && pem.is_number()) {
+                style["padding_em"] = core::py_round(std::clamp(core::to_float(pem), 0.05, 1.5), 3);
+            }
+            if (const Json al = core::py_get(line, "align"); al.is_string() && !al.get<std::string>().empty()) {
+                style["align"] = al;
+            }
+            if (const Json ash = core::py_get(line, "auto_shrink"); ash.is_boolean()) {
+                style["auto_shrink"] = ash.get<bool>();
+            }
+            if (const Json ds = core::py_get(line, "dash_style"); ds.is_string() && !ds.get<std::string>().empty()) {
+                style["dash_style"] = ds;
+            }
+            if (const Json tw = core::py_get(line, "tail_width_mm"); !tw.is_null() && tw.is_number()) {
+                style["tail_width_mm"] = core::py_round(std::clamp(core::to_float(tw), 0.8, 15.0), 2);
+            }
             const Json look_cfg = kinds.contains(balloon) ? kinds[balloon] : Json::object();
             const bool want_diamond =
                 core::truthy_at(line, "diamond_breaks") ||
@@ -1049,12 +1248,29 @@ std::pair<std::vector<BalloonPlacement>, std::vector<studio::Issue>> place_page(
 
             // (fukidashi@1: a line that says no kind, one tall column, is said in a capsule; a kind that is said is kept)
             const std::string drawn = shape_for(breaks, said, em);
-            std::array<double, 2> size =
-                (style.contains("drip_mm") || core::is_symbol(drawn)) ? measure_styled(breaks, drawn, em, style) : measure(breaks, drawn, em);
-            if (drawn == "sfx" && std::abs(sfx_scale - 1.0) > 1e-3) {
-                size[0] *= sfx_scale;
-                size[1] *= sfx_scale;
+            if (!style.contains("align") && breaks.size() >= 2 && in(drawn, {"speech", "thought", "whisper"})) {
+                style["align"] = "center";
             }
+            // Default commercial airy inner padding on oval balloons (speech, thought, whisper) whose legacy power-2.6
+            // fit left only 0.15 em at 45-degree corners; other shapes (capsule, polygon, rounded...) keep legacy measure
+            // unless padding_em is explicitly requested.
+            const bool wants_airy_balloon = in(drawn, {"speech", "thought", "whisper"});
+            const bool explicit_pad = style.contains("padding_em");
+            const double target_pad = explicit_pad ? core::to_float(style["padding_em"]) : (wants_airy_balloon ? core::kCommercialPadEm : kFitPad);
+
+            const auto measure_with_pad = [&](double pad_val) {
+                Json trial = style;
+                if (wants_airy_balloon || explicit_pad) trial["padding_em"] = pad_val;
+                std::array<double, 2> s = (trial.contains("drip_mm") || core::is_symbol(drawn) || trial.contains("padding_em") || trial.contains("align"))
+                                              ? measure_styled(breaks, drawn, em, trial)
+                                              : measure(breaks, drawn, em);
+                if (drawn == "sfx" && std::abs(sfx_scale - 1.0) > 1e-3) {
+                    s[0] *= sfx_scale;
+                    s[1] *= sfx_scale;
+                }
+                return s;
+            };
+            std::array<double, 2> size = measure_with_pad(target_pad);
             const Json beat_id = core::py_get(line, "beat_id");
             const Json speaker_id = speakers.is_object() && beat_id.is_string() && speakers.contains(beat_id.get<std::string>())
                                         ? speakers[beat_id.get<std::string>()]
@@ -1070,30 +1286,58 @@ std::pair<std::vector<BalloonPlacement>, std::vector<studio::Issue>> place_page(
             if (const Json explicit_grp = core::py_get(line, "group"); explicit_grp.is_string() && !explicit_grp.get<std::string>().empty()) {
                 group = explicit_grp.get<std::string>();
             }
-            std::optional<std::pair<Box, bool>> spot;
-            if (prev_here) {
-                const BalloonPlacement& prev = placements.back();
-                const Json prev_group = prev.style ? core::py_get(*prev.style, "group") : Json();
-                const bool explicit_same_group = group && core::py_truthy(prev_group) && core::py_str(prev_group) == *group;
-                const bool same = explicit_same_group ||
-                                  (!group && core::py_truthy(speaker_id) && core::py_equals(Json(prev.speaker_id), speaker_id) &&
-                                   std::any_of(std::begin(kJoined), std::end(kJoined), [&balloon](const char* k) { return balloon == k; }) &&
-                                   prev.balloon == balloon);
-                if (same) {  // (the same person or explicit group: the second balloon runs out of the first)
-                    spot = joined_spot({prev.x_mm, prev.y_mm, prev.w_mm, prev.h_mm}, size, rect, placed, placed.empty() ? 0 : placed.size() - 1,
-                                       figs, room);
-                    if (spot) {
-                        if (!group) {
-                            group = core::py_truthy(prev_group) ? core::py_str(prev_group)
-                                                                : "said" + std::to_string(pi) + "." + std::to_string(prev.line_index);
+            double chosen_pad = target_pad;
+            auto try_place = [&](const std::array<double, 2>& cand_size, bool commit_prev_group) -> std::optional<std::pair<Box, bool>> {
+                std::optional<std::pair<Box, bool>> found;
+                if (prev_here) {
+                    const BalloonPlacement& prev = placements.back();
+                    const Json prev_group = prev.style ? core::py_get(*prev.style, "group") : Json();
+                    const bool explicit_same_group = group && core::py_truthy(prev_group) && core::py_str(prev_group) == *group;
+                    const bool same = explicit_same_group ||
+                                      (!group && core::py_truthy(speaker_id) && core::py_equals(Json(prev.speaker_id), speaker_id) &&
+                                       std::any_of(std::begin(kJoined), std::end(kJoined), [&balloon](const char* k) { return balloon == k; }) &&
+                                       prev.balloon == balloon);
+                    if (same) {
+                        found = joined_spot({prev.x_mm, prev.y_mm, prev.w_mm, prev.h_mm}, cand_size, rect, placed,
+                                            placed.empty() ? 0 : placed.size() - 1, figs, room);
+                        if (found && commit_prev_group) {
+                            if (!group) {
+                                group = core::py_truthy(prev_group) ? core::py_str(prev_group)
+                                                                    : "said" + std::to_string(pi) + "." + std::to_string(prev.line_index);
+                            }
+                            Json restyled = prev.style ? *prev.style : Json::object();
+                            restyled["group"] = *group;
+                            placements.back().style = restyled;
                         }
-                        Json restyled = prev.style ? *prev.style : Json::object();
-                        restyled["group"] = *group;
-                        placements.back().style = restyled;
+                    }
+                }
+                if (!found) found = find_spot(rect, cand_size, placed, figs, speaker_id, near, &room);
+                return found;
+            };
+
+            std::optional<std::pair<Box, bool>> spot = try_place(size, false);
+            if (wants_airy_balloon && target_pad > kFitPad + 1e-6 && (!spot || (!explicit_pad && spot->second))) {
+                for (const double fallback_pad : {0.28, kFitPad}) {
+                    if (fallback_pad >= target_pad - 1e-6) continue;
+                    const auto fb_size = measure_with_pad(fallback_pad);
+                    const auto fb_spot = try_place(fb_size, false);
+                    if (fb_spot && (!spot || (spot->second && !fb_spot->second))) {
+                        size = fb_size;
+                        spot = fb_spot;
+                        chosen_pad = fallback_pad;
+                        if (!fb_spot->second) break;
                     }
                 }
             }
-            if (!spot) spot = find_spot(rect, size, placed, figs, speaker_id, near, &room);
+            if (spot) {
+                spot = try_place(size, true);  // finalize joined group link if applicable
+                if (wants_airy_balloon && chosen_pad > kFitPad + 1e-6) {
+                    style["padding_em"] = core::py_round(chosen_pad, 3);
+                    if (!style.contains("tail_width_mm")) style["tail_width_mm"] = (drawn == "whisper") ? 3.0 : 3.5;
+                } else if (!explicit_pad) {
+                    style.erase("padding_em");
+                }
+            }
             if (!spot) {
                 issues.push_back(error("balloon_overflow", path, "コマ " + slot + " に台詞が入らない（" + fixed(size[0], 0) + "×" + fixed(size[1], 0) + " mm）",
                                        fits(rect, drawn, placed.size(), em) + "。台詞を短くする、breaks で列を分ける、" +
@@ -1119,9 +1363,12 @@ std::pair<std::vector<BalloonPlacement>, std::vector<studio::Issue>> place_page(
             item.h_mm = core::py_round(box[3], 2);
             const Json explicit_tail_to = core::py_get(line, "tail_to");
             const Json explicit_tail_kind = core::py_get(line, "tail_kind");
+            const bool force_no_tail = explicit_tail_kind.is_string() && explicit_tail_kind.get<std::string>() == "none";
             const bool is_second_in_group =
                 group && prev_here && placements.back().style && core::py_equals(core::py_get(*placements.back().style, "group"), Json(*group));
-            if (explicit_tail_to.is_array() && explicit_tail_to.size() == 2) {
+            if (force_no_tail) {
+                // Explicitly suppress both outward and off-panel inward tails when tail_kind == "none".
+            } else if (explicit_tail_to.is_array() && explicit_tail_to.size() == 2) {
                 double tx = core::to_float(explicit_tail_to[0]);
                 double ty = core::to_float(explicit_tail_to[1]);
                 if (0.0 <= tx && tx <= 1.0 && 0.0 <= ty && ty <= 1.0) {
@@ -1135,13 +1382,17 @@ std::pair<std::vector<BalloonPlacement>, std::vector<studio::Issue>> place_page(
                     item.tail = pt;
                 }
             } else if (!is_second_in_group) {
-                const auto auto_tip = tail_of(box, core::py_str(core::py_get(line, "balloon", Json("speech"))), speaker_id, figs);
+                const bool is_airy = style.contains("padding_em") && core::to_float(style["padding_em"]) > kFitPad + 1e-6;
+                const std::string line_kind = core::py_str(core::py_get(line, "balloon", Json("speech")));
+                const auto auto_tip = tail_of(box, line_kind, speaker_id, figs, is_airy);
                 if (auto_tip && explicit_tail_kind.is_string() && !explicit_tail_kind.get<std::string>().empty()) {
                     item.tails = Json::array(
                         {Json::object({{"to", Json::array({core::py_round((*auto_tip)[0], 2), core::py_round((*auto_tip)[1], 2)})},
                                        {"kind", explicit_tail_kind}})});
-                } else {
+                } else if (auto_tip) {
                     item.tail = auto_tip;
+                } else if (const auto inward = offpanel_inward_tail(box, rect, item.balloon, speaker_id, figs)) {
+                    item.tails = *inward;
                 }
             }
             if (const Json rr = core::py_get(line, "ruby_runs"); rr.is_array() && !rr.empty()) item.ruby_runs = rr;

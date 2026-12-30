@@ -6,6 +6,7 @@
 #include <map>
 
 #include "core/error.hpp"
+#include "core/pyconv.hpp"
 #include "core/pynum.hpp"
 #include "formats/export.hpp"
 #include "formats/file_xmp.hpp"
@@ -45,12 +46,27 @@ int dpi_for_width(const core::Page& page, int width_px) {
     return static_cast<int>(std::max<std::int64_t>(36, core::py_round_int(width_px / (trim_w / 25.4))));
 }
 
+// Screen export render options: keep halftone dot screening off (`dots = false` -> moire-free flat greys / grayscale),
+// while enabling monochrome placed-art paper-white leveling (`finish = true`) on monochrome Studio / placed-finish pages
+// so off-white AI background washes (235..254) level cleanly into pure #FFFFFF paper without visible rectangular seams.
+render::RenderOptions screen_render_options(const core::Page& page, const core::Document& episode) {
+    render::RenderOptions options;
+    options.mode = "print";
+    options.dots = false;
+    const bool mono_studio_art =
+        page.spec.expression != "color" &&
+        (core::py_truthy(episode.studio) ||
+         std::any_of(page.layers.begin(), page.layers.end(), [](const core::Layer& l) {
+             return l.kind == core::LayerKind::Placed && l.finish && core::py_truthy(*l.finish);
+         }));
+    options.finish = mono_studio_art;
+    return options;
+}
+
 }  // namespace
 
 Image trimmed(const core::Page& page, const core::Document& episode, int dpi) {
-    render::RenderOptions options;
-    options.mode = "print";
-    options.finish = false;
+    const render::RenderOptions options = screen_render_options(page, episode);
     const Image image = render::render_page(page, dpi, options, &episode).image;
     const core::Rect trim = page.trim_rect_mm();
     // (the user's decision 15: an edge at the paper's own, 0 mm — the Webtoon type —, at 0, as crop_to cuts)
@@ -131,9 +147,7 @@ std::vector<fs::path> export_sns(const core::Document& episode, const fs::path& 
             if (second.value() < first.value()) std::swap(first, second);  // sorted((page.index, partner))
             const int dpi = static_cast<int>(
                 std::max<std::int64_t>(36, core::py_round_int(long_edge / (2 * page->spec.trim_size().first.value() / 25.4))));
-            render::RenderOptions options;
-            options.mode = "print";
-            options.finish = false;
+            const render::RenderOptions options = screen_render_options(*page, episode);
             Image image = render::render_spread(episode, first, second, dpi, options, true);
             image.thumbnail(render::Size{long_edge, long_edge}, render::Resample::Lanczos);
             written.push_back(save(output, image,

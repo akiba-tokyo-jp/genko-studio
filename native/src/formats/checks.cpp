@@ -889,6 +889,12 @@ Json page_issues(const core::Document& episode, const core::Page& page) {
                         const double to_mm = 25.4 / static_cast<double>(kCheckDpi);
                         ink_mm.reserve(strips.size());
                         bool overflowed = false;
+                        double min_clear_mm = 1e9;
+                        const double em_mm = static_cast<double>(sl.layout.em) * to_mm;
+                        const double border_half_mm =
+                            0.5 * std::max(0.0, (line->style.is_object() && line->style.contains("border_mm") && line->style["border_mm"].is_number())
+                                                    ? core::to_float(line->style["border_mm"])
+                                                    : 0.35);
                         const double bcx = bbody[0] + bbody[2] * 0.5;
                         const double bcy = bbody[1] + bbody[3] * 0.5;
                         const double ba = bbody[2] * 0.5;
@@ -899,20 +905,38 @@ Json page_issues(const core::Document& episode, const core::Page& page) {
                             const double x1m = (static_cast<double>(at.x) + static_cast<double>(s[2])) * to_mm;
                             const double y1m = (static_cast<double>(at.y) + static_cast<double>(s[3])) * to_mm;
                             ink_mm.push_back({x0m, y0m, x1m, y1m});
-                            if (!overflowed && kind != "none" && kind != "aside" && ba > 0.5 && bb > 0.5) {
+                            if (kind != "none" && kind != "aside" && ba > 0.5 && bb > 0.5) {
                                 const std::array<std::array<double, 2>, 4> corners{{{x0m, y0m}, {x1m, y0m}, {x0m, y1m}, {x1m, y1m}}};
                                 for (const auto& c : corners) {
                                     if (core::is_oval(*line)) {
                                         const double nx = (c[0] - bcx) / ba;
                                         const double ny = (c[1] - bcy) / bb;
-                                        if (nx * nx + ny * ny > 1.06 * 1.06) overflowed = true;
+                                        const double r2 = nx * nx + ny * ny;
+                                        if (r2 > 1.06 * 1.06) overflowed = true;
+                                        const double r = std::sqrt(r2);
+                                        if (r > 1e-6) {
+                                            const double dist_c = std::hypot(c[0] - bcx, c[1] - bcy);
+                                            const double clear = dist_c * (1.0 / r - 1.0) - border_half_mm;
+                                            min_clear_mm = std::min(min_clear_mm, clear);
+                                        }
                                     } else if (kind == "diamond") {
                                         const double nx = std::fabs(c[0] - bcx) / ba;
                                         const double ny = std::fabs(c[1] - bcy) / bb;
-                                        if (nx + ny > 1.06) overflowed = true;
-                                    } else if (c[0] < bbody[0] - 0.35 || c[0] > bbody[0] + bbody[2] + 0.35 || c[1] < bbody[1] - 0.35 ||
-                                               c[1] > bbody[1] + bbody[3] + 0.35) {
-                                        overflowed = true;
+                                        const double r = nx + ny;
+                                        if (r > 1.06) overflowed = true;
+                                        if (r > 1e-6) {
+                                            const double dist_c = std::hypot(c[0] - bcx, c[1] - bcy);
+                                            min_clear_mm = std::min(min_clear_mm, dist_c * (1.0 / r - 1.0) - border_half_mm);
+                                        }
+                                    } else {
+                                        if (c[0] < bbody[0] - 0.35 || c[0] > bbody[0] + bbody[2] + 0.35 || c[1] < bbody[1] - 0.35 ||
+                                            c[1] > bbody[1] + bbody[3] + 0.35) {
+                                            overflowed = true;
+                                        }
+                                        const double d_rect = std::min({c[0] - bbody[0], (bbody[0] + bbody[2]) - c[0], c[1] - bbody[1],
+                                                                        (bbody[1] + bbody[3]) - c[1]}) -
+                                                              border_half_mm;
+                                        min_clear_mm = std::min(min_clear_mm, d_rect);
                                     }
                                 }
                             }
@@ -922,6 +946,20 @@ Json page_issues(const core::Document& episode, const core::Page& page) {
                                                 "台詞「" + short_text +
                                                     "」の文字がフキダシの枠線からはみ出している。edit_line の auto_fit: true または move_line でフキダシを広げる",
                                                 box_json(std::vector<double>(bbody.begin(), bbody.end())), "line", line->id));
+                        } else {
+                            const bool check_tight_pad =
+                                (core::is_oval(*line) || kind == "rounded" || kind == "dotted_box" || kind == "tone_box" || kind == "fancy_box" ||
+                                 kind == "capsule" || kind == "polygon") &&
+                                (core::py_truthy(episode.studio) || (line->style.is_object() && line->style.contains("padding_em")));
+                            const double min_want_mm = std::max(1.05, em_mm * 0.25);
+                            if (check_tight_pad && min_clear_mm < min_want_mm) {
+                                const int tenths = std::max(0, static_cast<int>(std::round(std::max(0.0, min_clear_mm) * 10.0)));
+                                const std::string gap_str = std::to_string(tenths / 10) + "." + std::to_string(tenths % 10);
+                                out.push_back(issue("warning", "balloon_padding_tight", page,
+                                                    "台詞「" + short_text + "」の文字とフキダシ枠線が近すぎる（残り余白 約" + gap_str +
+                                                        "mm）。auto_fit: true で再採寸するか文字サイズ・内余白を調整する",
+                                                    box_json(std::vector<double>(bbody.begin(), bbody.end())), "line", line->id));
+                            }
                         }
                     }
                 }
