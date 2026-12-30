@@ -46,6 +46,7 @@ std::string rstrip_slash(std::string text) {
 std::string read_file_url(const std::string& url) {
     std::string rest = url.substr(url.find(':') + 1);
     if (const std::size_t hash = rest.find('#'); hash != std::string::npos) rest.erase(hash);
+    if (const std::size_t query = rest.find('?'); query != std::string::npos) rest.erase(query);
     std::string host;
     if (rest.compare(0, 2, "//") == 0) {
         const std::size_t slash = rest.find('/', 2);
@@ -206,7 +207,13 @@ std::string base() {
     return rstrip_slash(set.empty() ? std::string(kBase) : set);
 }
 
-std::string page_url(const std::string& style_id) { return base() + "/n/" + urls::quote(style_id) + "?lang=ja"; }
+std::string page_url(const std::string& style_id) { return page_url(style_id, ""); }
+
+std::string page_url(const std::string& style_id, const std::string& model) {
+    std::string out = base() + "/n/" + urls::quote(style_id) + "?lang=ja";
+    if (!model.empty()) out += "&model=" + urls::quote(model);
+    return out;
+}
 
 std::string get(const std::string& url) {
     const urls::Parts parts = urls::urlsplit(url);
@@ -276,8 +283,25 @@ Json full_path(const Json& data) {
     return out;
 }
 
-Json style(const Json& style_id) {
-    Json data = reply_json("/v1/styles/" + core::stylecat::check_id(style_id));
+Json style(const Json& style_id) { return style(style_id, ""); }
+
+Json style(const Json& style_id, const std::string& model) {
+    const std::string id = core::stylecat::check_id(style_id);
+    Json data;
+    if (!model.empty()) {
+        try {
+            data = reply_json("/v1/styles/" + id + "?model=" + urls::quote(model));
+        } catch (const CatalogError&) {
+            // Fall back to the unparameterised path only if the server serves this id without ?model=; otherwise rethrow.
+            try {
+                data = reply_json("/v1/styles/" + id);
+            } catch (const CatalogError&) {
+                throw;
+            }
+        }
+    } else {
+        data = reply_json("/v1/styles/" + id);
+    }
     const Json prompt = core::py_get(data, "prompt");
     if (!prompt.is_object() || !core::truthy_at(prompt, "ja")) throw CatalogError("この絵柄には言葉（prompt）が無い");
     return data;
@@ -326,7 +350,9 @@ std::optional<std::string> sample_png(const Json& data) {
     return formats::png_bytes(picture.convert(mono ? "L" : "RGB"), save);
 }
 
-Json saved(const Json& data, const std::optional<std::string>& sample_asset) {
+Json saved(const Json& data, const std::optional<std::string>& sample_asset) { return saved(data, sample_asset, ""); }
+
+Json saved(const Json& data, const std::optional<std::string>& sample_asset, const std::string& model) {
     const Json prompt = core::py_or(core::py_get(data, "prompt"), Json::object());
     const Json samples = core::py_or(core::py_get(data, "samples"), Json::array());
     const Json reference = core::py_get(data, "reference");
@@ -365,13 +391,19 @@ Json saved(const Json& data, const std::optional<std::string>& sample_asset) {
     out["version"] = core::py_get(data, "version");
     out["updated_at"] = core::py_get(data, "updated_at");
     out["terms"] = py_str(core::py_or(core::py_get(license, "terms"), Json("")));
-    out["source"] = base() + "/v1/styles/" + py_str(id);
+    out["source"] = base() + "/v1/styles/" + py_str(id) + (model.empty() ? std::string() : "?model=" + urls::quote(model));
     out["taken_at"] = std::string(now.data(), n);
     return out;
 }
 
 Json newer(const Json& kept) {
-    const Json now = style(core::subscript(kept, "id"));
+    std::string model;
+    const Json src = core::py_get(kept, "source");
+    if (src.is_string()) {
+        const urls::Parts sp = urls::urlparse(src.get<std::string>());
+        model = urls::parse_qs_first(sp.query, "model").value_or("");
+    }
+    const Json now = style(core::subscript(kept, "id"), model);
     if (core::py_equals(core::py_get(now, "version"), core::py_get(kept, "version")) &&
         core::py_equals(core::py_get(now, "updated_at"), core::py_get(kept, "updated_at"))) {
         return Json();
@@ -418,6 +450,21 @@ std::string style_id_from(const Json& text) {
         return *found;
     }
     return core::stylecat::check_id(given);
+}
+
+StyleRef style_ref_from(const Json& text, const Json& explicit_model) {
+    StyleRef out;
+    out.id = style_id_from(text);
+    if (core::py_truthy(explicit_model)) {
+        out.model = core::py_strip(py_str(explicit_model));
+        return out;
+    }
+    const std::string given = core::py_strip(py_str(core::py_or(text, Json(""))));
+    if (given.find("://") != std::string::npos) {
+        const urls::Parts parts = urls::urlparse(given);
+        out.model = core::py_strip(urls::parse_qs_first(parts.query, "model").value_or(""));
+    }
+    return out;
 }
 
 }  // namespace genko::service::stylecat

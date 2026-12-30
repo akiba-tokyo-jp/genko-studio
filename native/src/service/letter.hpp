@@ -47,6 +47,10 @@ struct BalloonPlacement {
     double w_mm = 0;
     double h_mm = 0;
     std::optional<std::array<double, 2>> tail;
+    std::optional<Json> tails;
+    std::optional<Json> ruby_runs;
+    std::optional<Json> emphasis_runs;
+    std::optional<Json> style_runs;
     std::string speaker_id;
     std::optional<Json> style;
     std::string wrap = "vertical";
@@ -108,5 +112,13 @@ double overlap(const Box& a, const Box& b);
 // balloons.ellipse_around(points, power): the smallest upright oval holding every point (width, height, dx, dy), as
 // numpy computes it.
 std::array<double, 4> ellipse_around(const std::vector<std::array<double, 2>>& points, double power);
+
+// P1: Reshape a Japanese utterance into a diamond/rhombus column profile (shorter outer columns, longer middle
+// column(s), breaking at natural phrase/punctuation boundaries without kinsoku line-head violations or 1-char orphans).
+std::vector<std::string> diamond_breaks(const std::string& raw, std::size_t target_cols = 0);
+
+// P1: Automatically extract style_runs entries (`[[token, {"tcy": true}], ...]`) for paired exclamation/question
+// marks (!?, ?!, !!, ??, ！？, ？！, ！！, ？？) and standalone 2-digit ASCII numbers.
+Json auto_tcy_runs(const std::string& text, const Json& existing_runs = Json());
 
 }  // namespace genko::service::letter

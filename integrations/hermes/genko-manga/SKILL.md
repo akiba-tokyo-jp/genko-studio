@@ -246,7 +246,9 @@ Genko は文章も絵も作らない。企画書・脚本・ネーム計画、�
 - 線をくっきりさせたいコマは `mcp__genko__derive`（`kind: "lineart"`）で採用中の絵から線を抜き出し、`adopt`（`to: "ink"`）で絵の上に置く。
   モノクロの原稿では、グレーの絵は印刷のときに Genko が網点に変える（`set_finish` の `preset: "manga_rich"` や `mode: "continuous"` / `"grayscale"`、`descreen: "guided"`、`hysteresis: true`、`mask_mode: "grabcut"` で豊かな階調と細線の保持を選べる）。画像はグレースケールで、トーンを描き込みすぎずに作る。
 - 効果音はネーム計画の台詞で `balloon: "sfx"` にする（Genko が大きな縁取り文字で描く。画像に描かせない。ネーム計画の `lines[]` に `rotate_deg`・`arc`・`scale`・`outline_mm` を添えると、傾き・弧の反り・大きさ・白フチ抜きまで一度に組める）。
-- 台詞の見た目は `apply_ops` の `edit_line` で直せる: `balloon`（speech・capsule・rounded・box・polygon・cloud・thought・shout・electric・flash・whisper・narration・dotted_box・tone_box・fancy_box・sfx・none）、`style`（`font`: antique・gothic・mincho・maru・hand・sfx・sfx_pop と、`inspect` の fonts にあるほかの書体、`size_mm`、`outline_mm` など）、`tails`（`[{to, via}]`、曲がったしっぽ・複数）。人間が直した見た目は変えない。
+- ネーム計画（`name_plan@1`）の `lines[]` では全フキダシ形状（`none`・`flash`・`cloud`・`box`・`heart`・`star`・`flower`・`diamond` 等）に加え、連結 `group`・`ruby_runs`・`emphasis_runs`・`style_runs`・`fill_tone`・`diamond_breaks: true`（楕円に合わせたひし形自動改行）・`auto_tcy: true`（`！？` や 2 桁数字の自動縦中横）・`pinned: true`（`finish_page` 再実行時の移動防止）を直接指定できる。台詞をあとから `edit_line` で書き換えるときは `auto_fit: true` を付けるとフキダシの大きさが自動で再計算される。
+- 断ち切り（`bleed: true`）のコマで端の人物や小物が裁ち落としで切れるのを防ぐには `mcp__genko__take_panel_art` に `trim_safe: true`（または `crop01: "trim_safe"`）を渡す。場所の左右反転や机の向き破綻を防ぐには企画書の `locations[].spatial`（`north`・`east`・`south`・`west`・`furniture_facing`）とネームの `panels[].camera_facing`、小物の員数維持には `panels[].props_state`、手引きペン風のコマ枠線には `border_style: "hand_pen"` / `"maru_pen"` を使う。
+- 台詞の見た目は `apply_ops` の `edit_line` で直せる: `balloon`（speech・capsule・rounded・box・polygon・cloud・thought・shout・electric・flash・whisper・narration・dotted_box・tone_box・fancy_box・heart・star・flower・diamond・sfx・none）、`style`（`font`: antique・gothic・mincho・maru・hand・sfx・sfx_pop と、`inspect` の fonts にあるほかの書体、`size_mm`、`outline_mm`、`pinned` など）、`tails`（`[{to, via}]`、曲がったしっぽ・複数）。人間が直した見た目は変えない。
 
 ## フキダシの形を選ぶ
 

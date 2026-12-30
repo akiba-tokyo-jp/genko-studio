@@ -1,7 +1,13 @@
 #include "core/fukidashi.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <initializer_list>
+#include <limits>
+#include <numbers>
 #include <optional>
+#include <string>
+#include <vector>
 
 #include "core/pyconv.hpp"
 #include "core/pynum.hpp"
@@ -186,6 +192,254 @@ bool uses_fukidashi2(const Document& doc) {
 
 bool says_balloon_geometry(const Document& doc) {
     return any_line(doc, [](const StoryLine& line) { return is_oval(line) || border_zero(line); });
+}
+
+namespace {
+
+std::size_t utf8_codepoints(std::string_view s) {
+    std::size_t n = 0;
+    for (unsigned char c : s) {
+        if ((c & 0xC0) != 0x80) ++n;
+    }
+    return n;
+}
+
+// Effective cell length of a single line/column when vertical tcy runs compress multi-char tokens into 1 cell.
+std::size_t effective_cells(std::string_view seg, const StoryLine& line, bool vertical) {
+    std::size_t total = utf8_codepoints(seg);
+    if (!vertical || total <= 1) return total;
+    if (line.style.is_object()) {
+        if (const auto t = line.style.find("tcy"); t != line.style.end() && py_truthy(*t) && total <= 4) return 1;
+    }
+    for (const auto& [word, run_style] : line.style_runs) {
+        if (word.empty() || !run_style.is_object()) continue;
+        const auto t = run_style.find("tcy");
+        if (t == run_style.end() || !py_truthy(*t)) continue;
+        const std::size_t wlen = utf8_codepoints(word);
+        if (wlen <= 1) continue;
+        std::size_t pos = 0;
+        while ((pos = seg.find(word, pos)) != std::string_view::npos) {
+            if (total > wlen - 1) total -= (wlen - 1);
+            pos += word.size();
+        }
+    }
+    return std::max<std::size_t>(1, total);
+}
+
+const double kFitRatios[48] = {
+    0x1.0000000000000p-2, 0x1.0f8e5b9be9bb2p-2, 0x1.200eb51dda99ap-2, 0x1.318fc0f7bb411p-2, 0x1.4421185b7b40dp-2, 0x1.57d3472185d94p-2,
+    0x1.6cb7da877268cp-2, 0x1.82e170d4143bbp-2, 0x1.9a63c9eed9e31p-2, 0x1.b353d8f945082p-2, 0x1.cdc7d6fa29b26p-2, 0x1.e9d756ab57ed6p-2,
+    0x1.03cdacbdaac53p-1, 0x1.139732eaf01e9p-1, 0x1.24564f6389c4fp-1, 0x1.3619ee8721709p-1, 0x1.48f1e4db6ff86p-1, 0x1.5ceefd2790643p-1,
+    0x1.7223076ac5110p-1, 0x1.88a0e8bc049f3p-1, 0x1.a07cac2073d03p-1, 0x1.b9cb9467cd874p-1, 0x1.d4a42f1ea3872p-1, 0x1.f11e68a75a232p-1,
+    0x1.07a9d0c5e3ddfp+0, 0x1.17af628d3bbe5p+0, 0x1.28ae30b1db299p+0, 0x1.3ab56055e54eap+0, 0x1.4dd5023481c86p+0, 0x1.621e20f2d70efp+0,
+    0x1.77a2d04fb9a0ap+0, 0x1.8e763d3f98503p+0, 0x1.a6acbf0300acep+0, 0x1.c05be946f5c74p+0, 0x1.db9a9f5f40781p+0, 0x1.f88128abdb958p+0,
+    0x1.0b94a31dd4871p+1, 0x1.1bd724dfdbcf1p+1, 0x1.2d1696f1c6614p+1, 0x1.3f6258101257fp+1, 0x1.52cab61055c84p+1, 0x1.6760fc68aca4ap+1,
+    0x1.7d3783992a621p+1, 0x1.9461c1850b458p+1, 0x1.acf45aca36e9fp+1, 0x1.c70535268828bp+1, 0x1.e2ab8afb3efefp+1, 0x1.0000000000000p+2,
+};
+
+std::array<double, 9> fit_linspace9(double span) {
+    const double start = -span;
+    const double step = (span - start) / 8.0;
+    std::array<double, 9> out{};
+    for (int i = 0; i < 9; ++i) out[i] = static_cast<double>(i) * step + start;
+    out[8] = span;
+    return out;
+}
+
+std::array<double, 2> fit_ellipse_around(const std::vector<std::array<double, 4>>& rects, double pad, double power_n) {
+    double min_x0 = rects[0][0], max_x1 = rects[0][2], min_y0 = rects[0][1], max_y1 = rects[0][3];
+    for (const auto& r : rects) {
+        min_x0 = std::min(min_x0, r[0]);
+        max_x1 = std::max(max_x1, r[2]);
+        min_y0 = std::min(min_y0, r[1]);
+        max_y1 = std::max(max_y1, r[3]);
+    }
+    const double cx = (min_x0 + max_x1) / 2.0;
+    const double cy = (min_y0 + max_y1) / 2.0;
+    std::vector<std::array<double, 2>> points;
+    points.reserve(rects.size() * 4);
+    for (const auto& r : rects) points.push_back({r[0] - pad - cx, r[1] - pad - cy});
+    for (const auto& r : rects) points.push_back({r[2] + pad - cx, r[1] - pad - cy});
+    for (const auto& r : rects) points.push_back({r[0] - pad - cx, r[3] + pad - cy});
+    for (const auto& r : rects) points.push_back({r[2] + pad - cx, r[3] + pad - cy});
+
+    double min_px = points[0][0], max_px = points[0][0], min_py = points[0][1], max_py = points[0][1];
+    for (const auto& p : points) {
+        min_px = std::min(min_px, p[0]);
+        max_px = std::max(max_px, p[0]);
+        min_py = std::min(min_py, p[1]);
+        max_py = std::max(max_py, p[1]);
+    }
+    const double span_x = (max_px - min_px) != 0.0 ? (max_px - min_px) : 1.0;
+    const double span_y = (max_py - min_py) != 0.0 ? (max_py - min_py) : 1.0;
+    bool have = false;
+    double best_area = 0.0, best_ratio = 1.0, best_b = 1.0;
+    std::array<double, 2> best_off{0.0, 0.0};
+    std::array<double, 2> centre{0.0, 0.0};
+    const auto pow_abs = [](double v, double n) {
+        const double a = std::fabs(v);
+        return n == 2.0 ? a * a : std::pow(a, n);
+    };
+    for (const double step : {0.18, 0.05}) {
+        const auto xs = fit_linspace9(span_x * step);
+        const auto ys = fit_linspace9(span_y * step);
+        std::vector<std::array<double, 2>> offs;
+        offs.reserve(81);
+        for (int r = 0; r < 9; ++r) {
+            for (int c = 0; c < 9; ++c) offs.push_back({centre[0] + xs[c], centre[1] + ys[r]});
+        }
+        for (const double ratio : kFitRatios) {
+            std::size_t k = 0;
+            double least = 0.0;
+            for (std::size_t o = 0; o < offs.size(); ++o) {
+                double need = -std::numeric_limits<double>::infinity();
+                for (const auto& p : points) {
+                    const double d = pow_abs((p[0] - offs[o][0]) / ratio, power_n) + pow_abs(p[1] - offs[o][1], power_n);
+                    need = std::max(need, d);
+                }
+                if (o == 0 || need < least) {
+                    least = need;
+                    k = o;
+                }
+            }
+            const double b = std::pow(least, 1.0 / power_n);
+            const double area = ratio * b * b;
+            if (!have || area < best_area) {
+                have = true;
+                best_area = area;
+                best_ratio = ratio;
+                best_b = b;
+                best_off = offs[k];
+            }
+        }
+        centre = best_off;
+    }
+    return {2.0 * best_ratio * best_b, 2.0 * best_b};
+}
+
+double fit_polygon_room(int sides) {
+    const int n = sides >= 5 && sides <= 12 ? sides : 8;
+    double worst = 1.0;
+    const double half = std::numbers::pi / static_cast<double>(n);
+    const double c = std::cos(half);
+    for (int k = 0; k < n; ++k) {
+        const double theta = (static_cast<double>(k) + 0.5) * 2.0 * half;
+        const double reach = (std::fabs(std::cos(theta)) + std::fabs(std::sin(theta))) / c;
+        worst = std::max(worst, reach);
+    }
+    return worst * 1.02;
+}
+
+}  // namespace
+
+std::array<double, 2> auto_fit_balloon_size(const StoryLine& line) {
+    const std::string kind = line.balloon.empty() ? std::string("speech") : line.balloon;
+    const bool vertical = line.wrap != "horizontal";
+    std::vector<std::string> cols;
+    std::size_t start = 0;
+    while (start <= line.text.size()) {
+        const std::size_t nl = line.text.find('\n', start);
+        const std::string seg = nl == std::string::npos ? line.text.substr(start) : line.text.substr(start, nl - start);
+        if (!seg.empty()) cols.push_back(seg);
+        if (nl == std::string::npos) break;
+        start = nl + 1;
+    }
+    if (cols.empty()) cols.emplace_back(" ");
+
+    const double default_em = kind == "sfx" ? 12.0 : 5.0;
+    const double em = style_number(line, "size_mm").value_or(default_em);
+    const double leading = style_number(line, "leading").value_or(0.4);
+    const double tracking = std::max(0.0, style_number(line, "tracking").value_or(0.0));
+    const double outline_extra = 2.0 * std::max(0.0, style_number(line, "outline_mm").value_or(0.0));
+
+    // Scale boost from any enlarged style_runs (`scale > 1`).
+    double max_run_scale = 1.0;
+    for (const auto& [word, run_style] : line.style_runs) {
+        (void)word;
+        if (run_style.is_object() && run_style.contains("scale") && run_style["scale"].is_number()) {
+            max_run_scale = std::max(max_run_scale, run_style["scale"].get<double>());
+        }
+    }
+    const double cell_em = em * std::min(2.0, max_run_scale);
+
+    std::vector<std::size_t> lengths;
+    lengths.reserve(cols.size());
+    std::size_t longest = 1;
+    for (const std::string& col : cols) {
+        const std::size_t len = std::max<std::size_t>(1, effective_cells(col, line, vertical));
+        lengths.push_back(len);
+        longest = std::max(longest, len);
+    }
+    const double count = static_cast<double>(cols.size());
+    const double across = cell_em * count + cell_em * leading * (count - 1.0) + outline_extra;
+    const double along = cell_em * (static_cast<double>(longest) + (longest > 1 ? tracking * static_cast<double>(longest - 1) : 0.0)) + outline_extra;
+    // Leave 4% breathing room along the line axis so proportional/yakumono metrics never wrap a 1-char orphan.
+    const double text_w = vertical ? across : along * 1.04;
+    const double text_h = vertical ? along * 1.04 : across;
+
+    if (kind == "sfx") return {py_round(text_w, 2), py_round(text_h, 2)};
+
+    constexpr double kFitPad = 0.15;
+    std::array<double, 2> out{text_w, text_h};
+    const bool oval_or_shout = (kind == "speech" || kind == "thought" || kind == "whisper" || kind == "shout");
+    if (oval_or_shout) {
+        std::vector<std::array<double, 4>> rects;
+        rects.reserve(cols.size());
+        for (std::size_t i = 0; i < cols.size(); ++i) {
+            const double span = cell_em * (static_cast<double>(lengths[i]) + (lengths[i] > 1 ? tracking * static_cast<double>(lengths[i] - 1) : 0.0)) * 1.04 +
+                                outline_extra;
+            if (vertical) {
+                const double x1 = text_w - static_cast<double>(i) * cell_em * (1.0 + leading);
+                rects.push_back({x1 - cell_em, 0.0, x1, span});
+            } else {
+                const double y0 = static_cast<double>(i) * cell_em * (1.0 + leading);
+                rects.push_back({0.0, y0, span, y0 + cell_em});
+            }
+        }
+        const bool fuller = (kind == "speech" || kind == "thought" || kind == "whisper") && letters_in_oval(line);
+        const double pwr = fuller ? 2.6 : 2.0;
+        const auto oval = fit_ellipse_around(rects, cell_em * kFitPad, pwr);
+        double keep = 1.0;
+        if (kind == "shout") {
+            const double spike = std::clamp(style_number(line, "spike_depth").value_or(0.26), 0.05, 0.6);
+            keep = 1.0 - spike - 0.02;
+        } else if (fuller) {
+            keep = kOvalRoom;
+        }
+        out = {oval[0] / keep, oval[1] / keep};
+    } else if (kind == "capsule") {
+        const double fit = cell_em * kFitPad;
+        const double narrow = std::min(text_w, text_h);
+        const double longer = std::max(text_w, text_h);
+        const double radius = narrow / 2.0 + fit + cell_em * 0.3;
+        const double corner = narrow / 2.0 + fit;
+        const double into = std::sqrt(std::max(0.0, radius * radius - corner * corner));
+        const double length = std::max(2.0 * radius, longer + 2.0 * fit + 2.0 * (radius - into));
+        out = text_w <= text_h ? std::array<double, 2>{2.0 * radius, length} : std::array<double, 2>{length, 2.0 * radius};
+    } else if (kind == "polygon") {
+        const double fit = cell_em * kFitPad;
+        const int sides = static_cast<int>(style_number(line, "sides").value_or(8.0));
+        const double grow = fit_polygon_room(sides);
+        out = {(text_w + 2.0 * fit) * grow, (text_h + 2.0 * fit) * grow};
+    } else if (is_symbol(kind)) {
+        const double fit = cell_em * kFitPad;
+        const double grow = kind == "diamond" ? 2.05 : kind == "heart" ? 1.65 : 1.85;
+        out = {(text_w + 2.0 * fit) * grow, (text_h + 2.0 * fit) * grow};
+    } else {
+        double pad = (kind == "none" || kind == "aside") ? 0.0 : cell_em / 4.0;
+        if (kind == "dotted_box" || kind == "tone_box" || kind == "fancy_box") pad *= 3.0;
+        if (kind == "electric") {
+            out = {(text_w + 2.0 * pad) / 0.76, (text_h + 2.0 * pad) / 0.76};
+        } else {
+            out = {text_w + 2.0 * pad, text_h + 2.0 * pad};
+        }
+    }
+
+    // Add drip height below the balloon body when style.drip_mm > 0.
+    if (const auto drip = style_number(line, "drip_mm"); drip && *drip > 0.0 && kind != "dotted_box" && kind != "flash" && kind != "picture" && kind != "none") {
+        out[1] += std::min(*drip, 30.0);
+    }
+    return {py_round(std::max(4.0, out[0]), 2), py_round(std::max(4.0, out[1]), 2)};
 }
 
 }  // namespace genko::core

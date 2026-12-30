@@ -440,7 +440,7 @@ private slots:
                 schemas.addData(QByteArray::fromStdString(str(t["name"]) + "\n" + genko::core::dump_python(t["inputSchema"]) + "\n"));
             }
             const QByteArray got = schemas.result().toHex();
-            QVERIFY2(got == QByteArrayLiteral("197ab822a4b3dd1e756abc9037c9ef474483261fe9691f4b8b6159fc5541a0b1"), got.constData());
+            QVERIFY2(got == QByteArrayLiteral("1e78fadd039c57babbe13150187635cafa8547d5d734154039718c74d5945f5a"), got.constData());
         }
         for (const char* person : {"approve", "approve_name", "approve_art", "approve_sheet", "chat_approval", "revoke", "comment",
                                    "accept_proposal", "reject_proposal", "close_ticket", "reopen_ticket", "export_book", "upscalers"}) {

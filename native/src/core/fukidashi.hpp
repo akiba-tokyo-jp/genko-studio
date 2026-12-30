@@ -103,4 +103,8 @@ bool uses_fukidashi2(const Document& doc);
 // layer's record's) — what a book of before is read otherwise for.
 bool says_balloon_geometry(const Document& doc);
 
+// Compute an auto-fitted balloon box size (w_mm, h_mm) for a line's current text, breaks, balloon shape, wrap,
+// style (size_mm, leading, tracking, outline_mm, sides, spike_depth, drip_mm) and tcy runs.
+std::array<double, 2> auto_fit_balloon_size(const StoryLine& line);
+
 }  // namespace genko::core

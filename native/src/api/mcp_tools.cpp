@@ -280,26 +280,26 @@ const std::vector<ToolSpec>& table() {
         採用し直し、regions（リストまたは "auto"）があれば顔と人物の位置を報告する。image は import_images の 1 件と
         同じ {file（studio/inbox/ の中）か asset, origin}。method は genko / genko_manga など。止まったら stopped_at にどの段かが入る。
         crop01（[x, y, 幅, 高さ] または "auto"）で、取り込む前に切り抜く。above_frames: true・clip_to: "none" でコマ枠線の手前へブチ抜き配置。)",
-         {{"project", Kind::Str, false, std::nullopt}, {"request_id", Kind::Str, false, std::nullopt}, {"image", Kind::Dict, false, std::nullopt}, {"regions", Kind::RegionsOrAuto, true, Json()}, {"upscale", Kind::Bool, false, Json(true)}, {"method", Kind::Str, false, Json("genko")}, {"crop01", Kind::CropOrAuto, true, Json()}, {"above_frames", Kind::Bool, true, Json()}, {"clip_to", Kind::Str, true, Json()}, {"session", Kind::Str, true, Json()}}},
+         {{"project", Kind::Str, false, std::nullopt}, {"request_id", Kind::Str, false, std::nullopt}, {"image", Kind::Dict, false, std::nullopt}, {"regions", Kind::RegionsOrAuto, true, Json()}, {"upscale", Kind::Bool, false, Json(true)}, {"method", Kind::Str, false, Json("genko")}, {"crop01", Kind::CropOrAuto, true, Json()}, {"above_frames", Kind::Bool, true, Json()}, {"clip_to", Kind::Str, true, Json()}, {"trim_safe", Kind::Bool, true, Json()}, {"session", Kind::Str, true, Json()}}},
         {"page_requests",
          R"(1 ページ分の未採用コマの絵の依頼パックをまとめて作る。tool（例 google:nano-banana）や megapixels を渡せる。only_pending=true（既定）で採用済み・skip のコマを省く。)",
          {{"project", Kind::Str, false, std::nullopt}, {"page", Kind::Int, false, std::nullopt}, {"mode", Kind::Str, false, Json("new")}, {"tool", Kind::Str, true, Json()}, {"megapixels", Kind::Float, true, Json()}, {"only_pending", Kind::Bool, false, Json(true)}, {"session", Kind::Str, true, Json()}}},
         {"take_page_art",
          R"(1 ページ分の生成画像をまとめて取り込み・採用・拡大・領域報告し、finish=true なら続けて finish_page まで行う。panels: [{request_id, image, regions?（"auto" 可）, crop01?（"auto" 可）, above_frames?, clip_to?}]。)",
-         {{"project", Kind::Str, false, std::nullopt}, {"page", Kind::Int, false, std::nullopt}, {"panels", Kind::ListDict, false, std::nullopt}, {"upscale", Kind::Bool, false, Json(true)}, {"method", Kind::Str, false, Json("genko")}, {"finish", Kind::Bool, false, Json(false)}, {"move_misread", Kind::Bool, false, Json(false)}, {"skip_art_fx", Kind::Bool, false, Json(false)}, {"session", Kind::Str, true, Json()}}},
+         {{"project", Kind::Str, false, std::nullopt}, {"page", Kind::Int, false, std::nullopt}, {"panels", Kind::ListDict, false, std::nullopt}, {"upscale", Kind::Bool, false, Json(true)}, {"method", Kind::Str, false, Json("genko")}, {"finish", Kind::Bool, false, Json(false)}, {"move_misread", Kind::Bool, false, Json(false)}, {"skip_art_fx", Kind::Bool, false, Json(false)}, {"trim_safe", Kind::Bool, true, Json()}, {"session", Kind::Str, true, Json()}}},
         {"style_catalog",
          R"(マンガの絵柄カタログ（https://manga.akiba.tokyo.jp）を読む。引数なし: 1段目のジャンルの一覧。
         style_id: その絵柄（言葉 prompt_ja・白黒かカラーか・1 つ下の段の children）。id のほか、サイトのページの URL（人が共有したもの）でもよい。children から選んで下の段へたどる。
         どの段で止めてもよい。同じ名前の絵柄が別の分類にあれば same_title_elsewhere に分類（path）と id が入る。
         title: 名前にその言葉を含む絵柄を全部（分類 path つき）。名前だけで指定されたら、これで重なりを確かめる。
         project だけ: 原稿の絵柄と、カタログに新しい版が出ているか（newer）。)",
-         {{"project", Kind::Str, true, Json()}, {"style_id", Kind::Str, true, Json()}, {"title", Kind::Str, true, Json()}, {"session", Kind::Str, true, Json()}}},
+         {{"project", Kind::Str, true, Json()}, {"style_id", Kind::Str, true, Json()}, {"title", Kind::Str, true, Json()}, {"model", Kind::Str, true, Json()}, {"session", Kind::Str, true, Json()}}},
         {"use_style",
          R"(カタログの絵柄を原稿の絵柄にする（言葉・描かない物・見本の絵・版を原稿に写す。サイトが変わっても原稿の絵柄は
         変わらない）。以後の generation_request の prompt・avoid・参照画像（refs/style_catalog.png）に入る。
         style_id null で Genko の言葉に戻す。試しのページで絵柄が固定されたあとは人しか変えられない。
         絵柄は本の印象を決めるので、選ぶ前に ask_human で人に確かめるのがよい。)",
-         {{"project", Kind::Str, false, std::nullopt}, {"style_id", Kind::Str, true, std::nullopt}, {"commit", Kind::Bool, false, Json(false)}, {"session", Kind::Str, true, Json()}}},
+         {{"project", Kind::Str, false, std::nullopt}, {"style_id", Kind::Str, true, std::nullopt}, {"commit", Kind::Bool, false, Json(false)}, {"model", Kind::Str, true, Json()}, {"session", Kind::Str, true, Json()}}},
         {"apply_ops",
          R"(細かい修正と作画の状態（台詞の移動・編集、コマの分割・結合、set_panel、import_candidates、adopt_candidate、
         set_placement など。一覧は inspect target=schemas ではなく genko://ops）。承認・ロック・ファイル読み込みの op は使えない
@@ -753,7 +753,7 @@ void check_value(Kind kind, const Json& value, const std::string& loc, Json& out
             }
             return;
         case Kind::CropOrAuto:
-            if (value.is_string() && value == Json("auto")) {
+            if (value.is_string() && (value == Json("auto") || value == Json("trim_safe"))) {
                 out = value;
             } else {
                 list_of(Kind::Float);
@@ -1022,13 +1022,13 @@ Call mapping(std::string_view tool, const Json& v) {
     } else if (tool == "figure_poses") {
         args({"project", "category", "tags", "query", "contact", "support", "props", "limit", "offset", "random", "seed", "sheet", "views", "body"});
     } else if (tool == "take_panel_art") {
-        args({"project", "request_id", "image", "regions", "upscale", "method", "crop01", "above_frames", "clip_to"});
+        args({"project", "request_id", "image", "regions", "upscale", "method", "crop01", "above_frames", "clip_to", "trim_safe"});
     } else if (tool == "take_page_art") {
-        args({"project", "page", "panels", "upscale", "method", "finish", "move_misread", "skip_art_fx"});
+        args({"project", "page", "panels", "upscale", "method", "finish", "move_misread", "skip_art_fx", "trim_safe"});
     } else if (tool == "style_catalog") {
-        args({"project", "style_id", "title"});
+        args({"project", "style_id", "title", "model"});
     } else if (tool == "use_style") {
-        args({"project", "style_id", "commit"});
+        args({"project", "style_id", "commit", "model"});
     } else if (tool == "apply_ops") {
         args({"project", "ops", "commit"});
     } else if (tool == "record_review") {

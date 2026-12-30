@@ -41,6 +41,7 @@
 #include "render/text/lettering.hpp"
 #include "render/tones.hpp"
 #include "storage/asset_store.hpp"
+#include "storage/fsutil.hpp"
 
 namespace genko::formats::checks {
 
@@ -683,6 +684,106 @@ void tone_print_issues(const core::StoryLine& line, const core::Page& page, cons
     }
 }
 
+struct ReportedFace {
+    std::string who;
+    std::string frame_id;
+    std::array<double, 4> core{};
+};
+
+std::vector<ReportedFace> collect_reported_faces(const core::Page& page) {
+    std::vector<ReportedFace> out;
+    for (const core::Frame* frame : page.leaf_frames()) {
+        if (!frame->panel || !core::py_truthy(*frame->panel)) continue;
+        const Json& panel = *frame->panel;
+        if (regions_stale(panel)) continue;
+        const Json* regions = core::dict_get(panel, "regions");
+        if (regions == nullptr || !regions->is_array()) continue;
+        const core::Rect clip = core::clip_box(page, frame, frame->bleed ? "bleed" : "frame");
+        const double cx0 = clip.x.value(), cy0 = clip.y.value();
+        const double cx1 = cx0 + clip.width.value(), cy1 = cy0 + clip.height.value();
+        for (const Json& r : *regions) {
+            const Json* rkind = core::dict_get(r, "kind");
+            const Json* rect = core::dict_get(r, "rect_mm");
+            if (rkind == nullptr || !core::is_one_of(*rkind, {"face", "head"}) || rect == nullptr || !rect->is_array() || rect->size() != 4) continue;
+            const std::vector<double> v = core::unpack_floats(*rect, 4);
+            if (!(v[2] > 0.0) || !(v[3] > 0.0)) continue;
+            const double fx0 = std::max(cx0, v[0] + v[2] * 0.15);
+            const double fy0 = std::max(cy0, v[1] + v[3] * 0.30);
+            const double fx1 = std::min(cx1, v[0] + v[2] * 0.85);
+            const double fy1 = std::min(cy1, v[1] + v[3] * 0.92);
+            if (fx1 <= fx0 + 0.5 || fy1 <= fy0 + 0.5) continue;
+            out.push_back(ReportedFace{str_or(core::dict_get(r, "char"), ""), frame->id, {fx0, fy0, fx1 - fx0, fy1 - fy0}});
+        }
+    }
+    return out;
+}
+
+bool point_in_balloon_body(const core::StoryLine& line, std::string_view kind, const std::array<double, 4>& bbody, double px, double py) {
+    (void)line;
+    const double bx = bbody[0], by = bbody[1], bw = bbody[2], bh = bbody[3];
+    if (!(bw > 0.0) || !(bh > 0.0)) return false;
+    if (px < bx || px > bx + bw || py < by || py > by + bh) return false;
+    if (kind == "speech" || kind == "thought" || kind == "whisper" || kind == "cloud" || kind == "shout" || kind == "electric") {
+        const double nx = (px - (bx + bw * 0.5)) / (bw * 0.5);
+        const double ny = (py - (by + bh * 0.5)) / (bh * 0.5);
+        return nx * nx + ny * ny <= 1.0;
+    }
+    if (kind == "diamond") {
+        const double nx = std::fabs(px - (bx + bw * 0.5)) / (bw * 0.5);
+        const double ny = std::fabs(py - (by + bh * 0.5)) / (bh * 0.5);
+        return nx + ny <= 1.0;
+    }
+    return true;
+}
+
+double balloon_face_cover_share(const core::StoryLine& line, std::string_view kind, const std::array<double, 4>& bbody,
+                                const std::array<double, 4>& fcore) {
+    if (overlap(bbody, fcore) <= 0.0) return 0.0;
+    constexpr int kGrid = 8;
+    int hit = 0;
+    for (int gy = 0; gy < kGrid; ++gy) {
+        const double py = fcore[1] + fcore[3] * (static_cast<double>(gy) + 0.5) / static_cast<double>(kGrid);
+        for (int gx = 0; gx < kGrid; ++gx) {
+            const double px = fcore[0] + fcore[2] * (static_cast<double>(gx) + 0.5) / static_cast<double>(kGrid);
+            if (point_in_balloon_body(line, kind, bbody, px, py)) ++hit;
+        }
+    }
+    return static_cast<double>(hit) / static_cast<double>(kGrid * kGrid);
+}
+
+bool segment_intersects_rect(double x0, double y0, double x1, double y1, const std::array<double, 4>& r) {
+    const double rx0 = r[0], ry0 = r[1], rx1 = r[2], ry1 = r[3];
+    auto inside = [&](double x, double y) { return rx0 <= x && x <= rx1 && ry0 <= y && y <= ry1; };
+    if (inside(x0, y0) || inside(x1, y1)) return true;
+    auto seg_hit = [](double ax, double ay, double bx, double by, double cx, double cy, double dx, double dy) {
+        auto cross = [](double ux, double uy, double vx, double vy) { return ux * vy - uy * vx; };
+        const double d1 = cross(dx - cx, dy - cy, ax - cx, ay - cy);
+        const double d2 = cross(dx - cx, dy - cy, bx - cx, by - cy);
+        const double d3 = cross(bx - ax, by - ay, cx - ax, cy - ay);
+        const double d4 = cross(bx - ax, by - ay, dx - ax, dy - ay);
+        return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0));
+    };
+    return seg_hit(x0, y0, x1, y1, rx0, ry0, rx1, ry0) || seg_hit(x0, y0, x1, y1, rx1, ry0, rx1, ry1) ||
+           seg_hit(x0, y0, x1, y1, rx1, ry1, rx0, ry1) || seg_hit(x0, y0, x1, y1, rx0, ry1, rx0, ry0);
+}
+
+bool point_in_triangle(double px, double py, double ax, double ay, double bx, double by, double cx, double cy) {
+    const double d1 = (px - bx) * (ay - by) - (ax - bx) * (py - by);
+    const double d2 = (px - cx) * (by - cy) - (bx - cx) * (py - cy);
+    const double d3 = (px - ax) * (cy - ay) - (cx - ax) * (py - ay);
+    const bool has_neg = (d1 < 0) || (d2 < 0) || (d3 < 0);
+    const bool has_pos = (d1 > 0) || (d2 > 0) || (d3 > 0);
+    return !(has_neg && has_pos);
+}
+
+bool triangle_intersects_rect(double ax, double ay, double bx, double by, double cx, double cy, const std::array<double, 4>& r) {
+    if (point_in_triangle(r[0], r[1], ax, ay, bx, by, cx, cy) || point_in_triangle(r[2], r[1], ax, ay, bx, by, cx, cy) ||
+        point_in_triangle(r[0], r[3], ax, ay, bx, by, cx, cy) || point_in_triangle(r[2], r[3], ax, ay, bx, by, cx, cy)) {
+        return true;
+    }
+    return segment_intersects_rect(ax, ay, bx, by, r) || segment_intersects_rect(bx, by, cx, cy, r) || segment_intersects_rect(cx, cy, ax, ay, r);
+}
+
 }  // namespace
 
 Json page_issues(const core::Document& episode, const core::Page& page) {
@@ -696,6 +797,7 @@ Json page_issues(const core::Document& episode, const core::Page& page) {
     std::vector<LostFace> lost;  // (fonts@1: the faces this page names that are not installed, in the order met)
     const Json* styles = episode.type_styles ? &*episode.type_styles : nullptr;
     std::vector<Json> toned_groups;  // (fukidashi@2: the joined groups whose tone has been looked at — a group's is its first line's)
+    const std::vector<ReportedFace> reported_faces = collect_reported_faces(page);
     for (const core::StoryLine* line : lines) {
         std::string text = line->text;
         std::erase(text, '\n');
@@ -727,16 +829,202 @@ Json page_issues(const core::Document& episode, const core::Page& page) {
                                     box_json(std::vector<double>(box.begin(), box.end())), "line", line->id));
             }
         }
+        // P0-A1 (1): Balloon covering reported character face_core.
+        const std::array<double, 4> bbody = core::body_box(*line);
+        if (kind != "sfx" && kind != "none" && bbody[2] > 0.0 && bbody[3] > 0.0) {
+            for (const ReportedFace& rf : reported_faces) {
+                if (line->frame_id && !line->frame_id->empty() && *line->frame_id != rf.frame_id) continue;
+                const double share = balloon_face_cover_share(*line, kind, bbody, rf.core);
+                if (share >= 0.20) {
+                    const int pct = static_cast<int>(std::lround(share * 100.0));
+                    const std::string who_label = rf.who.empty() ? std::string("キャラクター") : rf.who;
+                    out.push_back(issue("warning", "balloon_covers_face", page,
+                                        "台詞「" + short_text + "」のフキダシが" + who_label + "の顔に被っている（" + std::to_string(pct) +
+                                            "%）。move_line で顔を避ける",
+                                        box_json(std::vector<double>(bbody.begin(), bbody.end())), "line", line->id));
+                    break;
+                }
+            }
+        }
+        // P0-A1 (2): 1-char orphan wrap, balloon contour text overflow, and rendered glyph strips (in mm) for inward-tail collision.
+        std::vector<std::array<double, 4>> ink_mm;
+        const bool check_typeset_fit =
+            episode.strict_gates || core::py_truthy(episode.studio) || (line->frame_id && !line->frame_id->empty());
+        if (check_typeset_fit && kind != "sfx" && kind != "picture" && !text.empty() && render::text::shape_of(*line).empty() &&
+            !(line->path && !line->path->empty())) {
+            try {
+                constexpr int kCheckDpi = 150;
+                const render::text::SetLayout sl =
+                    render::text::set_layout(*line, kCheckDpi, std::nullopt, render::text::LetterParts{false, true, false, false});
+                if (sl.set.effects.empty() || std::find(sl.set.effects.begin(), sl.set.effects.end(), "text_path") == sl.set.effects.end()) {
+                    std::size_t explicit_nonempty = 0;
+                    std::size_t explicit_single = 0;
+                    std::size_t seg_start = 0;
+                    while (seg_start <= line->text.size()) {
+                        const std::size_t nl = line->text.find('\n', seg_start);
+                        const std::string seg = nl == std::string::npos ? line->text.substr(seg_start) : line->text.substr(seg_start, nl - seg_start);
+                        if (!seg.empty()) {
+                            ++explicit_nonempty;
+                            if (chars(seg).size() == 1) ++explicit_single;
+                        }
+                        if (nl == std::string::npos) break;
+                        seg_start = nl + 1;
+                    }
+                    std::size_t rendered_single = 0;
+                    for (const render::text::SetRow& row : sl.set.rows) {
+                        if (row.chars.size() == 1) ++rendered_single;
+                    }
+                    const bool studio_or_explicit = episode.strict_gates || core::py_truthy(episode.studio) ||
+                                                    line->text.find('\n') != std::string::npos ||
+                                                    (line->style.is_object() && line->style.contains("size_mm"));
+                    if (studio_or_explicit && explicit_nonempty > 0 && sl.set.rows.size() > explicit_nonempty && rendered_single > explicit_single) {
+                        out.push_back(issue("warning", "text_orphan_wrap", page,
+                                            "台詞「" + short_text +
+                                                "」がフキダシ内で1文字だけ折り返されている（泣き別れ）。edit_line の auto_fit: true または改行位置を調整する",
+                                            box_json(std::vector<double>(box.begin(), box.end())), "line", line->id));
+                    }
+                    if (!sl.layout.image.empty() && sl.layout.em > 0) {
+                        const render::Point at = render::text::lettering_at(*line, kCheckDpi, sl.layout.corner_x, sl.layout.corner_y);
+                        const auto strips = render::text::ink_rects(sl.layout.image, sl.layout.em);
+                        const double to_mm = 25.4 / static_cast<double>(kCheckDpi);
+                        ink_mm.reserve(strips.size());
+                        bool overflowed = false;
+                        const double bcx = bbody[0] + bbody[2] * 0.5;
+                        const double bcy = bbody[1] + bbody[3] * 0.5;
+                        const double ba = bbody[2] * 0.5;
+                        const double bb = bbody[3] * 0.5;
+                        for (const auto& s : strips) {
+                            const double x0m = (static_cast<double>(at.x) + static_cast<double>(s[0])) * to_mm;
+                            const double y0m = (static_cast<double>(at.y) + static_cast<double>(s[1])) * to_mm;
+                            const double x1m = (static_cast<double>(at.x) + static_cast<double>(s[2])) * to_mm;
+                            const double y1m = (static_cast<double>(at.y) + static_cast<double>(s[3])) * to_mm;
+                            ink_mm.push_back({x0m, y0m, x1m, y1m});
+                            if (!overflowed && kind != "none" && kind != "aside" && ba > 0.5 && bb > 0.5) {
+                                const std::array<std::array<double, 2>, 4> corners{{{x0m, y0m}, {x1m, y0m}, {x0m, y1m}, {x1m, y1m}}};
+                                for (const auto& c : corners) {
+                                    if (core::is_oval(*line)) {
+                                        const double nx = (c[0] - bcx) / ba;
+                                        const double ny = (c[1] - bcy) / bb;
+                                        if (nx * nx + ny * ny > 1.06 * 1.06) overflowed = true;
+                                    } else if (kind == "diamond") {
+                                        const double nx = std::fabs(c[0] - bcx) / ba;
+                                        const double ny = std::fabs(c[1] - bcy) / bb;
+                                        if (nx + ny > 1.06) overflowed = true;
+                                    } else if (c[0] < bbody[0] - 0.35 || c[0] > bbody[0] + bbody[2] + 0.35 || c[1] < bbody[1] - 0.35 ||
+                                               c[1] > bbody[1] + bbody[3] + 0.35) {
+                                        overflowed = true;
+                                    }
+                                }
+                            }
+                        }
+                        if (overflowed) {
+                            out.push_back(issue("warning", "balloon_text_overflow", page,
+                                                "台詞「" + short_text +
+                                                    "」の文字がフキダシの枠線からはみ出している。edit_line の auto_fit: true または move_line でフキダシを広げる",
+                                                box_json(std::vector<double>(bbody.begin(), bbody.end())), "line", line->id));
+                        }
+                    }
+                }
+            } catch (const render::NotYetPorted&) {
+                throw;
+            } catch (const std::exception&) {
+            }
+        }
         std::vector<Json> tails = line->tails;
         if (tails.empty() && line->tail) tails.push_back(Json{{"to", Json::array({line->tail->x.json(), line->tail->y.json()})}});
         for (const Json& tail : tails) {
             const Json* to = core::dict_get(tail, "to");
             const Json* tail_kind = core::dict_get(tail, "kind");
-            if (tail_kind != nullptr && *tail_kind == Json("inward")) continue;  // (fukidashi@1: a notch's tip is inside)
+            if (tail_kind != nullptr && *tail_kind == Json("inward")) {
+                // P0-A1 (3): Check whether inward notch triangle slices into rendered glyph ink.
+                if (to != nullptr && to->is_array() && to->size() >= 2 && !ink_mm.empty() && bbody[2] > 0.0 && bbody[3] > 0.0) {
+                    const double tx = core::to_float((*to)[0]);
+                    const double ty = core::to_float((*to)[1]);
+                    const double bcx = bbody[0] + bbody[2] * 0.5;
+                    const double bcy = bbody[1] + bbody[3] * 0.5;
+                    const Json* via = core::dict_get(tail, "via");
+                    double dir_x = tx - bcx;
+                    double dir_y = ty - bcy;
+                    if (via != nullptr && via->is_array() && via->size() >= 2) {
+                        dir_x = core::to_float((*via)[0]) - tx;
+                        dir_y = core::to_float((*via)[1]) - ty;
+                    } else {
+                        // Nearest point on ellipse/rect boundary from tip outward.
+                        const double dx_l = tx - bbody[0], dx_r = (bbody[0] + bbody[2]) - tx;
+                        const double dy_t = ty - bbody[1], dy_b = (bbody[1] + bbody[3]) - ty;
+                        const double m = std::min({std::fabs(dx_l), std::fabs(dx_r), std::fabs(dy_t), std::fabs(dy_b)});
+                        if (m == std::fabs(dx_l)) {
+                            dir_x = -1.0;
+                            dir_y = 0.0;
+                        } else if (m == std::fabs(dx_r)) {
+                            dir_x = 1.0;
+                            dir_y = 0.0;
+                        } else if (m == std::fabs(dy_t)) {
+                            dir_x = 0.0;
+                            dir_y = -1.0;
+                        } else {
+                            dir_x = 0.0;
+                            dir_y = 1.0;
+                        }
+                    }
+                    const double dlen = std::hypot(dir_x, dir_y);
+                    if (dlen > 1e-6) {
+                        const double ux = dir_x / dlen, uy = dir_y / dlen;
+                        // Ray from tip (tx, ty) along (ux, uy) out to body_box edge.
+                        double reach = 0.0;
+                        for (int step = 1; step <= 80; ++step) {
+                            const double dist = static_cast<double>(step) * 0.5;
+                            const double rx = tx + ux * dist, ry = ty + uy * dist;
+                            if (!point_in_balloon_body(*line, kind, bbody, rx, ry)) {
+                                reach = dist;
+                                break;
+                            }
+                            reach = dist;
+                        }
+                        const double bx_edge = tx + ux * reach;
+                        const double by_edge = ty + uy * reach;
+                        const Json* w_json = core::dict_get(tail, "width_mm");
+                        const double half_w = 0.5 * (w_json != nullptr && w_json->is_number() ? core::to_float(*w_json) : 3.2);
+                        const double px_n = -uy * half_w, py_n = ux * half_w;
+                        const double ax = bx_edge + px_n, ay = by_edge + py_n;
+                        const double bx2 = bx_edge - px_n, by2 = by_edge - py_n;
+                        bool hit_glyph = false;
+                        for (const auto& strip : ink_mm) {
+                            const std::array<double, 4> padded{strip[0] - 0.15, strip[1] - 0.15, strip[2] + 0.15, strip[3] + 0.15};
+                            if (triangle_intersects_rect(ax, ay, bx2, by2, tx, ty, padded)) {
+                                hit_glyph = true;
+                                break;
+                            }
+                        }
+                        if (hit_glyph) {
+                            out.push_back(issue("warning", "inward_tail_hits_text", page,
+                                                "台詞「" + short_text +
+                                                    "」の内向きツノ（inward）が文字に重なっている。フキダシを広げるかツノの先端位置をずらす",
+                                                box_json(std::vector<double>(bbody.begin(), bbody.end())), "line", line->id));
+                        }
+                    }
+                }
+                continue;
+            }
             if (to != nullptr && core::py_truthy(*to) && core::tail_hidden(*line, *to)) {
                 out.push_back(issue("warning", "tail_hidden", page,
                                     "台詞「" + short_text + "」の尾がフキダシの中に埋もれている（誰の台詞か分からない）。move_line の tail で先を外に出す",
                                     box_json(std::vector<double>(box.begin(), box.end())), "line", line->id));
+            } else if (to != nullptr && to->is_array() && to->size() >= 2) {
+                // P0-A1 (4): Check whether outward tail tip stabs directly into a character's face_core.
+                const double tx = core::to_float((*to)[0]);
+                const double ty = core::to_float((*to)[1]);
+                for (const ReportedFace& rf : reported_faces) {
+                    const double inset = 0.5;
+                    if (rf.core[2] > 2 * inset && rf.core[3] > 2 * inset && tx >= rf.core[0] + inset && tx <= rf.core[0] + rf.core[2] - inset &&
+                        ty >= rf.core[1] + inset && ty <= rf.core[1] + rf.core[3] - inset) {
+                        const std::string who_label = rf.who.empty() ? std::string("キャラクター") : rf.who;
+                        out.push_back(issue("warning", "tail_hits_face", page,
+                                            "台詞「" + short_text + "」のシッポ先端が" + who_label + "の顔の中に刺さっている。顔の手前で止める",
+                                            box_json(std::vector<double>(bbody.begin(), bbody.end())), "line", line->id));
+                        break;
+                    }
+                }
             }
         }
         {  // (fukidashi@2, SPEC BALLOON-02: a tone inside the balloon that will not print on a monochrome page)
@@ -1046,6 +1334,87 @@ Json studio_check(const core::Document& episode, const fs::path& project, const 
             const Json* locked = character != nullptr ? core::dict_get(*character, "locked") : nullptr;
             if (locked == nullptr || !core::py_truthy(*locked)) {
                 errors.push_back(pf_issue("sheet_not_approved", "error", "/characters/" + core::py_str(cid), core::py_str(cid) + " の設定画が承認されていない"));
+            }
+        }
+        // P2: Visual distinction check across approved character sheets (face_asset / asset) at thumbnail scale.
+        struct FaceSignature {
+            std::string id;
+            double mean = 0.0;
+            double sigma = 0.0;
+            std::array<double, 64> grid{};
+        };
+        std::vector<FaceSignature> sigs;
+        for (const auto& [cid_json, ch_val] : characters.items) {
+            if (!ch_val.is_object()) continue;
+            const Json* locked = core::dict_get(ch_val, "locked");
+            if (locked == nullptr || !core::py_truthy(*locked)) continue;
+            std::string asset_ref;
+            for (const Json& ref : core::iterate(core::py_get(ch_val, "refs", Json::array()))) {
+                if (!ref.is_object()) continue;
+                const Json* rk = core::dict_get(ref, "kind");
+                const Json* ra = core::dict_get(ref, "asset");
+                if (ra == nullptr || !ra->is_string() || ra->get<std::string>().empty()) continue;
+                if (rk != nullptr && *rk == Json("face")) {
+                    asset_ref = ra->get<std::string>();
+                    break;
+                }
+                if (asset_ref.empty() && rk != nullptr && *rk == Json("sheet")) {
+                    asset_ref = ra->get<std::string>();
+                }
+            }
+            if (asset_ref.empty() && locked->is_object()) {
+                if (const Json* fa = core::dict_get(*locked, "face_asset"); fa != nullptr && fa->is_string()) asset_ref = fa->get<std::string>();
+            }
+            if (asset_ref.empty()) continue;
+            const auto raw_bytes = store.get_bytes(asset_ref, ".png");
+            if (!raw_bytes) continue;
+            try {
+                const render::Image img = render::open_image(*raw_bytes).convert("L").resize(render::Size{32, 32}, render::Resample::Box);
+                const std::string bytes = img.tobytes();
+                if (bytes.size() != 1024) continue;
+                double sum = 0.0, sq = 0.0;
+                for (unsigned char b : bytes) {
+                    const double v = static_cast<double>(b);
+                    sum += v;
+                    sq += v * v;
+                }
+                FaceSignature fsig;
+                fsig.id = core::py_str(cid_json);
+                fsig.mean = sum / 1024.0;
+                fsig.sigma = std::sqrt(std::max(0.0, sq / 1024.0 - fsig.mean * fsig.mean));
+                if (fsig.sigma < 4.0) continue;  // skip synthetic flat-grey test placeholder rectangles
+                for (int gy = 0; gy < 8; ++gy) {
+                    for (int gx = 0; gx < 8; ++gx) {
+                        double cell = 0.0;
+                        for (int dy = 0; dy < 4; ++dy) {
+                            for (int dx = 0; dx < 4; ++dx) {
+                                const unsigned char px =
+                                    static_cast<unsigned char>(bytes[static_cast<std::size_t>((gy * 4 + dy) * 32 + (gx * 4 + dx))]);
+                                cell += (255.0 - static_cast<double>(px)) / 255.0;  // normalized ink density 0..1
+                            }
+                        }
+                        fsig.grid[static_cast<std::size_t>(gy * 8 + gx)] = cell / 16.0;
+                    }
+                }
+                sigs.push_back(std::move(fsig));
+            } catch (const std::exception&) {
+            }
+        }
+        for (std::size_t i = 0; i < sigs.size(); ++i) {
+            for (std::size_t j = i + 1; j < sigs.size(); ++j) {
+                double sq_diff = 0.0;
+                for (std::size_t k = 0; k < 64; ++k) {
+                    const double d = sigs[i].grid[k] - sigs[j].grid[k];
+                    sq_diff += d * d;
+                }
+                const double rms = std::sqrt(sq_diff / 64.0);
+                if (rms < 0.048 && std::fabs(sigs[i].mean - sigs[j].mean) < 12.0) {
+                    warnings.push_back(pf_issue(
+                        "sheet_visually_similar", "warning", "/characters/" + sigs[j].id,
+                        "キャラ " + sigs[i].id + " と " + sigs[j].id +
+                            " の承認済み設定画（顔アップ）の明度・シルエット分布が非常に近く、縮小表示で見分けにくいおそれがあります",
+                        "眼鏡・襟元・髪色トーン差などの視覚記号を追加して設定画を更新する"));
+                }
             }
         }
     }

@@ -140,6 +140,37 @@ std::vector<fs::path> export_sns(const core::Document& episode, const fs::path& 
                                    detail::join(dest, stem(episode) + "_spread_" + detail::padded(first, 3) + "-" + detail::padded(second, 3)), fmt,
                                    quality, xmp));
         }
+        // P1: When `spreads` is requested on an SNS/X manga that has no explicit `spread_with` pages (e.g. a 2-page or
+        // 4-page X post), pair consecutive story pages in reading order (`binding == Right`: first page on RIGHT,
+        // second page on LEFT; `binding == Left`: first page on LEFT, second page on RIGHT) with a subtle center divider.
+        if (done.empty() && episode.pages.size() >= 2) {
+            const bool rtl = (episode.binding == core::Binding::Right);
+            for (std::size_t i = 0; i + 1 < episode.pages.size(); i += 2) {
+                const core::Page& first_pg = *episode.pages[i];
+                const core::Page& second_pg = *episode.pages[i + 1];
+                const core::Page& left_pg = rtl ? second_pg : first_pg;
+                const core::Page& right_pg = rtl ? first_pg : second_pg;
+                const double pair_w = left_pg.spec.trim_size().first.value() + right_pg.spec.trim_size().first.value();
+                const double pair_h = std::max(left_pg.spec.trim_size().second.value(), right_pg.spec.trim_size().second.value());
+                const double longest = std::max(pair_w, pair_h);
+                const int dpi = static_cast<int>(std::max<std::int64_t>(36, core::py_round_int(long_edge / (longest / 25.4))));
+                const Image left_img = trimmed(left_pg, episode, dpi);
+                const Image right_img = trimmed(right_pg, episode, dpi);
+                constexpr int kDividerPx = 2;
+                Image pair = Image::create("RGB",
+                                           render::Size{left_img.width() + kDividerPx + right_img.width(),
+                                                        std::max(left_img.height(), right_img.height())},
+                                           render::Ink{255, 255, 255});
+                pair.paste(left_img, render::Point{0, 0});
+                pair.paste(render::Ink{216, 216, 216}, render::Box{left_img.width(), 0, left_img.width() + kDividerPx, pair.height()});
+                pair.paste(right_img, render::Point{left_img.width() + kDividerPx, 0});
+                pair.thumbnail(render::Size{long_edge, long_edge}, render::Resample::Lanczos);
+                written.push_back(save(
+                    output, pair,
+                    detail::join(dest, stem(episode) + "_spread_" + detail::padded(first_pg.index, 3) + "-" + detail::padded(second_pg.index, 3)),
+                    fmt, quality, xmp));
+            }
+        }
     }
     output.commit();
     return written;

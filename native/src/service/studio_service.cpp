@@ -321,11 +321,17 @@ ToolResult StudioService::status(const Json& a) {
 }
 
 ToolResult StudioService::style_catalog(const Json& a) {
-    Json style_id = a["style_id"];
+    const Json raw_style_id = a["style_id"];
+    Json style_id = raw_style_id;
+    std::string style_model;
     const Json& title = a["title"];
     const Json& project = a["project"];
     try {
-        if (py_truthy(style_id)) style_id = stylecat::style_id_from(style_id);  // (a page URL a person shared works too)
+        if (py_truthy(raw_style_id)) {
+            const stylecat::StyleRef ref = stylecat::style_ref_from(raw_style_id, py_get(a, "model"));
+            style_id = Json(ref.id);
+            style_model = ref.model;
+        }
         if (py_truthy(title)) {
             const Json found = stylecat::find(title);
             Json data = Json::object({{"found", found}});
@@ -340,7 +346,7 @@ ToolResult StudioService::style_catalog(const Json& a) {
             return ToolResult(true, std::move(data));
         }
         if (py_truthy(style_id)) {
-            const Json data = stylecat::style(style_id);
+            const Json data = stylecat::style(style_id, style_model);
             Json shown = briefs::catalog_node(data);
             Json same = Json::array();
             try {
@@ -351,7 +357,7 @@ ToolResult StudioService::style_catalog(const Json& a) {
             if (!same.empty()) shown["same_title_elsewhere"] = same;
             const Json id = util::item(data, "id");
             if (!id.is_string()) throw core::PyTypeError("quote() doesn't support '" + core::py_type_name(id) + "' objects");
-            return ToolResult(true, Json::object({{"style", std::move(shown)}, {"page_url", stylecat::page_url(id.get<std::string>())}}));
+            return ToolResult(true, Json::object({{"style", std::move(shown)}, {"page_url", stylecat::page_url(id.get<std::string>(), style_model)}}));
         }
         if (py_truthy(project)) {
             const core::Document doc = load_episode(project_path(project));
@@ -378,9 +384,14 @@ ToolResult StudioService::use_style(const Json& a) {
     core::Document doc = load_episode(path);
     std::vector<Issue> issues;
     const Json& style_id = a["style_id"];
+    std::string style_model;
     Json data;
     try {
-        if (py_truthy(style_id)) data = stylecat::style(stylecat::style_id_from(style_id));
+        if (py_truthy(style_id)) {
+            const stylecat::StyleRef ref = stylecat::style_ref_from(style_id, py_get(a, "model"));
+            style_model = ref.model;
+            data = stylecat::style(Json(ref.id), style_model);
+        }
     } catch (const stylecat::CatalogError& exc) {
         return fail(exc.what(), "style_catalog", "/style_id");
     }
@@ -433,7 +444,7 @@ ToolResult StudioService::use_style(const Json& a) {
         }
         std::optional<std::string> asset;
         if (png) asset = storage::AssetStore(path).put_bytes(*png, ".png");
-        catalog = stylecat::saved(data, asset);
+        catalog = stylecat::saved(data, asset, style_model);
     }
     try {
         session.apply(Json::array({Json::object({{"op", "set_style_catalog"}, {"catalog", catalog}})}), actor_);

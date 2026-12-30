@@ -231,6 +231,64 @@ std::vector<PointMM> rough_outline(const std::vector<PointMM>& points, std::stri
     return out;
 }
 
+// P2: Hand-drawn kabura-pen ("hand_pen") and delicate 70s shojo freehand maru-pen ("maru_pen") panel borders:
+// smooth low-frequency hand drift along each side, deterministic pen-pressure width swell, and subtle corner taper.
+void draw_hand_pen_border(Draw& draw, const std::vector<PointMM>& points, double width_mm, int dpi, const Ink& rgb,
+                          std::string_view seed, bool maru_pen, double drift_mm, double swell, double taper) {
+    if (points.size() < 2) return;
+    core::PyRandom rng = core::PyRandom::from_str(seed.empty() ? std::string_view("hand_frame") : seed);
+    const double base_mm = maru_pen ? width_mm * 0.78 : width_mm;
+    const double base_px = std::max(1.0, static_cast<double>(mm_to_px(base_mm, dpi)));
+    std::vector<PointMM> ring(points);
+    ring.push_back(points.front());
+
+    for (std::size_t i = 0; i + 1 < ring.size(); ++i) {
+        const PointMM& a = ring[i];
+        const PointMM& b = ring[i + 1];
+        const double length = core::py_dist(a.x, a.y, b.x, b.y);
+        if (length < 1e-6) continue;
+        const double nx = -(b.y - a.y) / length;
+        const double ny = (b.x - a.x) / length;
+
+        // Smooth long-wavelength hand drift knots (pinned to 0 at corners so panel corners meet cleanly).
+        const std::size_t n_knots = std::max<std::size_t>(3, static_cast<std::size_t>(core::py_trunc_int(length / 22.0)) + 2);
+        std::vector<double> knots(n_knots, 0.0);
+        for (std::size_t k = 1; k + 1 < n_knots; ++k) knots[k] = rng.uniform(-drift_mm, drift_mm);
+
+        const double phase1 = rng.uniform(0.0, 2.0 * core::kPi);
+        const double phase2 = rng.uniform(0.0, 2.0 * core::kPi);
+        const double cycles = std::max(1.0, std::round(length / (maru_pen ? 32.0 : 45.0)));
+        const std::int64_t steps = std::max<std::int64_t>(8, core::py_trunc_int(length / 1.2));
+
+        std::vector<PointD> pts_px;
+        pts_px.reserve(static_cast<std::size_t>(steps) + 1);
+        for (std::int64_t s = 0; s <= steps; ++s) {
+            const double t = static_cast<double>(s) / static_cast<double>(steps);
+            const double pos = t * static_cast<double>(n_knots - 1);
+            const std::size_t at = std::min(n_knots - 2, static_cast<std::size_t>(core::py_trunc_int(pos)));
+            const double f = (1.0 - core::py_cos((pos - static_cast<double>(at)) * core::kPi)) * 0.5;
+            const double drift = knots[at] * (1.0 - f) + knots[at + 1] * f;
+            pts_px.push_back(xy_point(a.x + (b.x - a.x) * t + nx * drift, a.y + (b.y - a.y) * t + ny * drift, dpi));
+        }
+
+        for (std::int64_t s = 0; s < steps; ++s) {
+            const double tm = (static_cast<double>(s) + 0.5) / static_cast<double>(steps);
+            double pressure = 1.0 + swell * (0.65 * std::sin(2.0 * core::kPi * cycles * tm + phase1) +
+                                             0.35 * std::sin(4.0 * core::kPi * cycles * tm + phase2));
+            // Entry & exit pen taper near panel corners (入り抜き), keeping corners closed at >= 1 px.
+            constexpr double kTaperZone = 0.08;
+            if (tm < kTaperZone) {
+                pressure *= (1.0 - taper * (1.0 - tm / kTaperZone));
+            } else if (tm > 1.0 - kTaperZone) {
+                pressure *= (1.0 - taper * (1.0 - (1.0 - tm) / kTaperZone));
+            }
+            const int seg_w = std::max(1, static_cast<int>(std::lround(base_px * std::clamp(pressure, 0.35, 1.55))));
+            const std::vector<PointD> seg{pts_px[static_cast<std::size_t>(s)], pts_px[static_cast<std::size_t>(s + 1)]};
+            draw.line(seg, rgb, seg_w, Joint::Curve);
+        }
+    }
+}
+
 void draw_border(Draw& draw, const std::vector<PointMM>& points, double width_mm, int dpi, const core::Json* style,
                  std::string_view seed) {
     // style = style or {}
@@ -273,6 +331,12 @@ void draw_border(Draw& draw, const std::vector<PointMM>& points, double width_mm
     } else if (kind == "rough") {
         const auto pts = rough_outline(points, seed.empty() ? std::string_view("frame") : seed, number("wobble_mm", 0.35));
         ring(pts, width_px);
+    } else if (kind == "hand_pen" || kind == "maru_pen") {
+        const bool maru = (kind == "maru_pen");
+        const double drift = number("wobble_mm", maru ? 0.13 : 0.06);
+        const double swell = number("swell", maru ? 0.38 : 0.26);
+        const double taper = number("taper", maru ? 0.32 : 0.24);
+        draw_hand_pen_border(draw, points, width_mm, dpi, rgb, seed, maru, drift, swell, taper);
     } else {
         ring(points, width_px);
     }

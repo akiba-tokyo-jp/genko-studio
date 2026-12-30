@@ -1,6 +1,7 @@
 #include "service/letter.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <limits>
 
@@ -155,7 +156,7 @@ bool obvious(const Box& box, const Figure& speaker, const std::vector<Figure>& f
     for (const Figure& f : figs) {
         if (&f != &speaker) others.push_back(&f);
     }
-    if (others.empty()) return true;
+    if (others.empty()) return false;
     const double near = gap(box, head_of(speaker));
     return near <= 3.0 && std::all_of(others.begin(), others.end(), [&](const Figure* f) { return gap(box, head_of(*f)) >= core::py_max(12.0, near + 10.0); });
 }
@@ -289,6 +290,188 @@ std::array<double, 4> ellipse_around(const std::vector<std::array<double, 2>>& p
         centre = best_off;
     }
     return {2 * best_ratio * best_b, 2 * best_b, best_off[0], best_off[1]};
+}
+
+namespace {
+
+std::vector<std::string> split_utf8_chars(const std::string& s) {
+    std::vector<std::string> out;
+    std::size_t i = 0;
+    while (i < s.size()) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        std::size_t len = 1;
+        if ((c & 0x80) == 0) len = 1;
+        else if ((c & 0xE0) == 0xC0) len = 2;
+        else if ((c & 0xF0) == 0xE0) len = 3;
+        else if ((c & 0xF8) == 0xF0) len = 4;
+        if (i + len > s.size()) len = s.size() - i;
+        out.push_back(s.substr(i, len));
+        i += len;
+    }
+    return out;
+}
+
+bool is_kinsoku_head(const std::string& ch) {
+    for (const char* k : {"、", "。", "！", "？", "!",  "?",  "…",  "―",  "ー", "っ", "ゃ", "ゅ", "ょ", "ぁ", "ぃ", "ぅ", "ぇ",
+                          "ぉ", "ッ", "ャ", "ュ", "ョ", "ァ", "ィ", "ゥ", "ェ", "ォ", "」", "』", "）", "】", "〉", "》", "・"}) {
+        if (ch == k) return true;
+    }
+    return false;
+}
+
+bool is_kinsoku_tail(const std::string& ch) {
+    for (const char* k : {"「", "『", "（", "【", "〈", "《"}) {
+        if (ch == k) return true;
+    }
+    return false;
+}
+
+bool is_punct_break(const std::string& ch) {
+    for (const char* k : {"、", "。", "！", "？", "!", "?", "」", "』", "）"}) {
+        if (ch == k) return true;
+    }
+    return false;
+}
+
+bool is_particle_break(const std::string& ch) {
+    for (const char* k : {"は", "が", "を", "に", "で", "と", "も", "へ", "ね", "よ", "な", "ぞ", "わ"}) {
+        if (ch == k) return true;
+    }
+    return false;
+}
+
+bool is_paired_span(const std::string& a, const std::string& b) {
+    if (a == "…" && b == "…") return true;
+    if (a == "―" && b == "―") return true;
+    const auto bang_q = [](const std::string& x) { return x == "!" || x == "?" || x == "！" || x == "？"; };
+    if (bang_q(a) && bang_q(b)) return true;
+    if (a.size() == 1 && b.size() == 1 && std::isdigit(static_cast<unsigned char>(a[0])) && std::isdigit(static_cast<unsigned char>(b[0]))) return true;
+    return false;
+}
+
+}  // namespace
+
+std::vector<std::string> diamond_breaks(const std::string& raw, std::size_t target_cols) {
+    std::string flat;
+    flat.reserve(raw.size());
+    for (char c : raw) {
+        if (c != '\n' && c != '\r') flat.push_back(c);
+    }
+    const std::vector<std::string> chars = split_utf8_chars(flat);
+    const std::size_t n = chars.size();
+    if (n == 0) return {};
+    if (n <= 6 && target_cols < 2) return {flat};
+
+    std::size_t cols = target_cols;
+    if (cols < 2) {
+        cols = n <= 13 ? 2 : n <= 23 ? 3 : n <= 34 ? 4 : 5;
+    }
+    cols = std::max(cols, (n + 13) / 14);  // keep every column within kMaxColumnChars (14)
+    cols = std::min(cols, std::max<std::size_t>(1, n / 2));
+    if (cols <= 1) return {flat};
+
+    // Diamond profile weights: shorter outer columns, fuller middle column(s) to match oval contour curvature.
+    std::vector<double> weights(cols, 1.0 / static_cast<double>(cols));
+    if (cols == 2) {
+        weights = {0.46, 0.54};
+    } else if (cols == 3) {
+        weights = {0.27, 0.46, 0.27};
+    } else if (cols == 4) {
+        weights = {0.20, 0.30, 0.30, 0.20};
+    } else {
+        double sum = 0.0;
+        for (std::size_t c = 0; c < cols; ++c) {
+            const double t = static_cast<double>(c) / static_cast<double>(cols - 1);
+            weights[c] = 0.55 + 0.45 * std::sin(t * 3.14159265358979323846);
+            sum += weights[c];
+        }
+        for (double& w : weights) w /= sum;
+    }
+
+    std::vector<double> ideal_cum(cols + 1, 0.0);
+    for (std::size_t c = 0; c < cols; ++c) ideal_cum[c + 1] = ideal_cum[c] + weights[c] * static_cast<double>(n);
+
+    // DP: dp[c][i] = min cost to place `c` columns covering chars[0..i).
+    constexpr double kInf = 1e18;
+    std::vector<std::vector<double>> dp(cols + 1, std::vector<double>(n + 1, kInf));
+    std::vector<std::vector<std::size_t>> prev(cols + 1, std::vector<std::size_t>(n + 1, 0));
+    dp[0][0] = 0.0;
+
+    auto cut_penalty = [&](std::size_t i) -> double {
+        if (i == 0 || i >= n) return 0.0;
+        double pen = 0.0;
+        const std::string& left = chars[i - 1];
+        const std::string& right = chars[i];
+        if (is_kinsoku_head(right)) pen += 120.0;
+        if (is_kinsoku_tail(left)) pen += 120.0;
+        if (is_paired_span(left, right)) pen += 90.0;
+        if (is_punct_break(left) && !is_kinsoku_head(right)) pen -= 2.4;
+        else if (is_particle_break(left) && !is_kinsoku_head(right) && !is_particle_break(right)) pen -= 1.6;
+        return pen;
+    };
+
+    for (std::size_t c = 1; c <= cols; ++c) {
+        const double ideal_len = weights[c - 1] * static_cast<double>(n);
+        for (std::size_t i = c * 2; i <= n; ++i) {
+            for (std::size_t j = (c - 1) * 2; j < i; ++j) {
+                if (dp[c - 1][j] >= kInf * 0.5) continue;
+                const std::size_t seg_len = i - j;
+                double cost = dp[c - 1][j];
+                if (seg_len < 2) cost += 200.0;   // never emit 1-char orphan columns
+                if (seg_len > 14) cost += 250.0;  // keep within lint::kMaxColumnChars (14)
+                const double diff_len = static_cast<double>(seg_len) - ideal_len;
+                const double diff_pos = static_cast<double>(i) - ideal_cum[c];
+                cost += diff_len * diff_len * 1.15 + diff_pos * diff_pos * 0.45;
+                if (i < n) cost += cut_penalty(i);
+                if (cost < dp[c][i]) {
+                    dp[c][i] = cost;
+                    prev[c][i] = j;
+                }
+            }
+        }
+    }
+
+    if (dp[cols][n] >= kInf * 0.5) return {flat};
+    std::vector<std::size_t> bounds(cols + 1, 0);
+    bounds[cols] = n;
+    for (std::size_t c = cols; c >= 1; --c) bounds[c - 1] = prev[c][bounds[c]];
+
+    std::vector<std::string> out;
+    out.reserve(cols);
+    for (std::size_t c = 0; c < cols; ++c) {
+        std::string col;
+        for (std::size_t k = bounds[c]; k < bounds[c + 1]; ++k) col += chars[k];
+        if (!col.empty()) out.push_back(std::move(col));
+    }
+    return out.empty() ? std::vector<std::string>{flat} : out;
+}
+
+Json auto_tcy_runs(const std::string& text, const Json& existing_runs) {
+    Json out = existing_runs.is_array() ? existing_runs : Json::array();
+    std::vector<std::string> seen;
+    for (const Json& item : out) {
+        if (item.is_array() && !item.empty() && item[0].is_string()) seen.push_back(item[0].get<std::string>());
+    }
+    const auto add_token = [&](const std::string& tok) {
+        if (tok.empty() || std::find(seen.begin(), seen.end(), tok) != seen.end()) return;
+        seen.push_back(tok);
+        out.push_back(Json::array({tok, Json::object({{"tcy", true}})}));
+    };
+
+    // 1. Paired exclamation / question marks (ASCII and full-width).
+    for (const char* pair_tok : {"!?", "?!", "!!", "??", "！？", "？！", "！！", "？？"}) {
+        if (text.find(pair_tok) != std::string::npos) add_token(pair_tok);
+    }
+    // 2. Standalone 2-digit ASCII numbers (not part of 3+ digit sequences).
+    for (std::size_t i = 0; i + 1 < text.size(); ++i) {
+        const auto is_dig = [](char c) { return std::isdigit(static_cast<unsigned char>(c)) != 0; };
+        if (is_dig(text[i]) && is_dig(text[i + 1])) {
+            const bool prev_dig = i > 0 && is_dig(text[i - 1]);
+            const bool next_dig = (i + 2 < text.size()) && is_dig(text[i + 2]);
+            if (!prev_dig && !next_dig) add_token(text.substr(i, 2));
+        }
+    }
+    return out;
 }
 
 Json looks(const Json& bible) {
@@ -825,11 +1008,49 @@ std::pair<std::vector<BalloonPlacement>, std::vector<studio::Issue>> place_page(
                 style["outline_mm"] = core::py_round(omm, 2);
                 if (omm > 0.0 && !style.contains("outline_rgb")) style["outline_rgb"] = Json::array({255, 255, 255});
             }
+            // P1: Forward unlocked fukidashi@1 / fukidashi@2 / pinned properties directly from name_plan lines[].
+            if (core::truthy_at(line, "tcy")) style["tcy"] = true;
+            if (core::truthy_at(line, "double")) style["double"] = true;
+            if (core::truthy_at(line, "pinned")) style["pinned"] = true;
+            if (const Json wmm = core::py_get(line, "wave_mm"); !wmm.is_null() && wmm.is_number()) {
+                style["wave_mm"] = core::py_round(std::clamp(core::to_float(wmm), 0.0, 3.0), 2);
+            }
+            if (const Json dmm = core::py_get(line, "drip_mm"); !dmm.is_null() && dmm.is_number()) {
+                const double dv = std::clamp(core::to_float(dmm), 0.0, 30.0);
+                if (dv > 0.0) style["drip_mm"] = core::py_round(dv, 2);
+            }
+            if (const Json bmm = core::py_get(line, "border_mm"); !bmm.is_null() && bmm.is_number()) {
+                style["border_mm"] = core::py_round(std::max(0.0, core::to_float(bmm)), 3);
+            }
+            if (const Json ft = core::py_get(line, "fill_tone"); ft.is_object()) {
+                Json clean_ft = Json::object();
+                for (const auto& [fk, fv] : ft.items()) {
+                    if (!fv.is_null()) clean_ft[fk] = fv;
+                }
+                if (!clean_ft.empty()) style["fill_tone"] = std::move(clean_ft);
+            }
+            const Json look_cfg = kinds.contains(balloon) ? kinds[balloon] : Json::object();
+            const bool want_diamond =
+                core::truthy_at(line, "diamond_breaks") ||
+                (core::py_get(line, "diamond_breaks").is_null() && core::truthy_at(look_cfg, "diamond_breaks"));
+            const bool want_auto_tcy =
+                core::truthy_at(line, "auto_tcy") ||
+                (core::py_get(line, "auto_tcy").is_null() && core::truthy_at(look_cfg, "auto_tcy"));
+
             const double em = core::to_float(core::py_or(core::py_get(style, "size_mm"), Json(kEmMm)));
-            const std::vector<std::string> breaks = strings_of(core::py_get(line, "breaks", Json::array()));
+            std::vector<std::string> breaks = strings_of(core::py_get(line, "breaks", Json::array()));
+            if (want_diamond && !breaks.empty()) {
+                const std::size_t hint_cols = breaks.size() >= 2 ? breaks.size() : 0;
+                breaks = diamond_breaks(joined(breaks, ""), hint_cols);
+            }
+            const std::string full_text = joined(breaks, "\n");
+            Json line_style_runs = core::py_get(line, "style_runs");
+            if (want_auto_tcy) line_style_runs = auto_tcy_runs(full_text, line_style_runs);
+
             // (fukidashi@1: a line that says no kind, one tall column, is said in a capsule; a kind that is said is kept)
             const std::string drawn = shape_for(breaks, said, em);
-            std::array<double, 2> size = measure(breaks, drawn, em);
+            std::array<double, 2> size =
+                (style.contains("drip_mm") || core::is_symbol(drawn)) ? measure_styled(breaks, drawn, em, style) : measure(breaks, drawn, em);
             if (drawn == "sfx" && std::abs(sfx_scale - 1.0) > 1e-3) {
                 size[0] *= sfx_scale;
                 size[1] *= sfx_scale;
@@ -846,19 +1067,26 @@ std::pair<std::vector<BalloonPlacement>, std::vector<studio::Issue>> place_page(
             }
             const bool prev_here = !placements.empty() && placements.back().slot == slot;
             std::optional<std::string> group;
+            if (const Json explicit_grp = core::py_get(line, "group"); explicit_grp.is_string() && !explicit_grp.get<std::string>().empty()) {
+                group = explicit_grp.get<std::string>();
+            }
             std::optional<std::pair<Box, bool>> spot;
             if (prev_here) {
                 const BalloonPlacement& prev = placements.back();
-                const bool same = core::py_truthy(speaker_id) && core::py_equals(Json(prev.speaker_id), speaker_id) &&
-                                  std::any_of(std::begin(kJoined), std::end(kJoined), [&balloon](const char* k) { return balloon == k; }) &&
-                                  prev.balloon == balloon;
-                if (same) {  // (the same person again: the second balloon runs out of the first)
+                const Json prev_group = prev.style ? core::py_get(*prev.style, "group") : Json();
+                const bool explicit_same_group = group && core::py_truthy(prev_group) && core::py_str(prev_group) == *group;
+                const bool same = explicit_same_group ||
+                                  (!group && core::py_truthy(speaker_id) && core::py_equals(Json(prev.speaker_id), speaker_id) &&
+                                   std::any_of(std::begin(kJoined), std::end(kJoined), [&balloon](const char* k) { return balloon == k; }) &&
+                                   prev.balloon == balloon);
+                if (same) {  // (the same person or explicit group: the second balloon runs out of the first)
                     spot = joined_spot({prev.x_mm, prev.y_mm, prev.w_mm, prev.h_mm}, size, rect, placed, placed.empty() ? 0 : placed.size() - 1,
                                        figs, room);
                     if (spot) {
-                        const Json prev_group = prev.style ? core::py_get(*prev.style, "group") : Json();
-                        group = core::py_truthy(prev_group) ? core::py_str(prev_group)
-                                                            : "said" + std::to_string(pi) + "." + std::to_string(prev.line_index);
+                        if (!group) {
+                            group = core::py_truthy(prev_group) ? core::py_str(prev_group)
+                                                                : "said" + std::to_string(pi) + "." + std::to_string(prev.line_index);
+                        }
                         Json restyled = prev.style ? *prev.style : Json::object();
                         restyled["group"] = *group;
                         placements.back().style = restyled;
@@ -883,13 +1111,42 @@ std::pair<std::vector<BalloonPlacement>, std::vector<studio::Issue>> place_page(
             item.slot = slot;
             item.line_index = static_cast<std::int64_t>(li);
             item.beat_id = core::py_get(line, "beat_id", Json(""));
-            item.text = joined(breaks, "\n");
+            item.text = full_text;
             item.balloon = balloon == "aside" ? "none" : drawn;
             item.x_mm = core::py_round(box[0], 2);
             item.y_mm = core::py_round(box[1], 2);
             item.w_mm = core::py_round(box[2], 2);
             item.h_mm = core::py_round(box[3], 2);
-            if (!group) item.tail = tail_of(box, core::py_str(core::py_get(line, "balloon", Json("speech"))), speaker_id, figs);
+            const Json explicit_tail_to = core::py_get(line, "tail_to");
+            const Json explicit_tail_kind = core::py_get(line, "tail_kind");
+            const bool is_second_in_group =
+                group && prev_here && placements.back().style && core::py_equals(core::py_get(*placements.back().style, "group"), Json(*group));
+            if (explicit_tail_to.is_array() && explicit_tail_to.size() == 2) {
+                double tx = core::to_float(explicit_tail_to[0]);
+                double ty = core::to_float(explicit_tail_to[1]);
+                if (0.0 <= tx && tx <= 1.0 && 0.0 <= ty && ty <= 1.0) {
+                    tx = rect[0] + rect[2] * tx;
+                    ty = rect[1] + rect[3] * ty;
+                }
+                const std::array<double, 2> pt{core::py_round(tx, 2), core::py_round(ty, 2)};
+                if (explicit_tail_kind.is_string() && !explicit_tail_kind.get<std::string>().empty()) {
+                    item.tails = Json::array({Json::object({{"to", Json::array({pt[0], pt[1]})}, {"kind", explicit_tail_kind}})});
+                } else {
+                    item.tail = pt;
+                }
+            } else if (!is_second_in_group) {
+                const auto auto_tip = tail_of(box, core::py_str(core::py_get(line, "balloon", Json("speech"))), speaker_id, figs);
+                if (auto_tip && explicit_tail_kind.is_string() && !explicit_tail_kind.get<std::string>().empty()) {
+                    item.tails = Json::array(
+                        {Json::object({{"to", Json::array({core::py_round((*auto_tip)[0], 2), core::py_round((*auto_tip)[1], 2)})},
+                                       {"kind", explicit_tail_kind}})});
+                } else {
+                    item.tail = auto_tip;
+                }
+            }
+            if (const Json rr = core::py_get(line, "ruby_runs"); rr.is_array() && !rr.empty()) item.ruby_runs = rr;
+            if (const Json er = core::py_get(line, "emphasis_runs"); er.is_array() && !er.empty()) item.emphasis_runs = er;
+            if (line_style_runs.is_array() && !line_style_runs.empty()) item.style_runs = line_style_runs;
             item.speaker_id = core::py_truthy(speaker_id) ? core::py_str(speaker_id) : std::string();
             if (!style.empty()) item.style = style;
             placements.push_back(std::move(item));
@@ -949,7 +1206,14 @@ Json placements_to_ops(const Json& page_index, const std::vector<BalloonPlacemen
         op["y_mm"] = p.y_mm;
         op["w_mm"] = p.w_mm;
         op["h_mm"] = p.h_mm;
-        if (p.tail) op["tail"] = Json::array({core::py_round((*p.tail)[0], 2), core::py_round((*p.tail)[1], 2)});
+        if (p.tails) {
+            op["tails"] = *p.tails;
+        } else if (p.tail) {
+            op["tail"] = Json::array({core::py_round((*p.tail)[0], 2), core::py_round((*p.tail)[1], 2)});
+        }
+        if (p.ruby_runs) op["ruby_runs"] = *p.ruby_runs;
+        if (p.emphasis_runs) op["emphasis_runs"] = *p.emphasis_runs;
+        if (p.style_runs) op["style_runs"] = *p.style_runs;
         Json style = p.style ? *p.style : Json::object();
         if (!p.speaker_id.empty()) style["speaker_id"] = p.speaker_id;
         if (!style.empty()) op["style"] = style;

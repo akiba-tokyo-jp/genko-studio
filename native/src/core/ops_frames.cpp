@@ -297,8 +297,8 @@ std::vector<Point> float_points(const Json& raw) {
 
 // ops._border_style: a panel border's look.
 Json border_style(const Json& raw) {
-    static const char* const kKinds[] = {"solid", "double", "dashed", "dotted", "rough"};
-    const std::string message = "line kind must be one of solid, double, dashed, dotted, rough";
+    static const char* const kKinds[] = {"solid", "double", "dashed", "dotted", "rough", "hand_pen", "maru_pen"};
+    const std::string message = "line kind must be one of solid, double, dashed, dotted, rough, hand_pen, maru_pen";
     if (!raw.is_object()) throw OpError(message);
     const Json* kind_value = get(raw, "kind");
     const std::string kind = kind_value != nullptr && py_truthy(*kind_value) ? py_str(*kind_value) : "solid";
@@ -307,7 +307,7 @@ Json border_style(const Json& raw) {
     out["kind"] = kind;
     if (truthy_at(raw, "rgb")) out["rgb"] = ints_json(rgb3(raw["rgb"], "rgb"));
     static const std::tuple<const char*, double, double> kRanges[] = {
-        {"gap_mm", 0.1, 10.0}, {"dash_mm", 0.01, 30.0}, {"wobble_mm", 0.0, 3.0}};
+        {"gap_mm", 0.1, 10.0}, {"dash_mm", 0.01, 30.0}, {"wobble_mm", 0.0, 3.0}, {"swell", 0.0, 0.9}, {"taper", 0.0, 0.5}};
     for (const auto& [key, lo, hi] : kRanges) {
         const Json* value = get(raw, key);
         if (value != nullptr && !value->is_null()) out[key] = py_clamp(to_float(*value), lo, hi);

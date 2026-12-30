@@ -406,7 +406,7 @@ Json clear_page(Work& work, std::size_t at, const std::string& agent) {
     return ops;
 }
 
-CompiledLayout apply_layout(Work& work, const Json& page_index, const Json& plan, const std::string& agent) {
+CompiledLayout apply_layout(Work& work, const Json& page_index, const Json& plan, const std::string& agent, const Json& bible) {
     {
         const core::Page& page = work.doc.page(find_page(work.doc, page_index));
         if (!is_blank(work.doc, page)) throw LayoutError("/", core::py_str(page_index) + " ページはすでにコマか台詞がある（replace:true で作り直す）");
@@ -538,16 +538,22 @@ CompiledLayout apply_layout(Work& work, const Json& page_index, const Json& plan
             extra.push_back(Json::object({{"op", "set_frame"}, {"page", page_index}, {"frame_id", *frame_id}, {"bleed", true}}));
         }
     }
-    // komawari@1: each panel's border (border_mm; 0 は枠なし) and whether its art runs past it (overflow: はみ出し)
+    // komawari@1 + P2: each panel's border (border_mm; 0 は枠なし), overflow (はみ出し), and pen border_style (hand_pen / maru_pen / etc.)
+    const Json bible_bstyle =
+        bible.is_object() ? core::py_get(core::py_or(core::py_get(bible, "style"), Json::object()), "border_style") : Json();
     for (const Json& panel : core::iterate(core::py_or(core::py_get(plan, "panels"), Json::array()))) {
         const Json border = core::py_get(panel, "border_mm");
         const Json overflow = core::py_get(panel, "overflow");
-        if (border.is_null() && overflow.is_null()) continue;
+        const Json panel_bstyle = core::py_get(panel, "border_style");
+        const Json effective_bstyle = !panel_bstyle.is_null() ? panel_bstyle : bible_bstyle;
+        const bool want_line = effective_bstyle.is_string() && effective_bstyle != Json("solid");
+        if (border.is_null() && overflow.is_null() && !want_line) continue;
         const std::string* frame_id = out.frame_of(core::py_str(core::py_get(panel, "slot")));
         if (frame_id == nullptr) continue;
         Json op = Json::object({{"op", "set_frame"}, {"page", page_index}, {"frame_id", *frame_id}});
         if (!border.is_null()) op["border_mm"] = core::to_float(border);
         if (!overflow.is_null()) op["clip"] = !core::py_truthy(overflow);
+        if (want_line) op["line"] = Json::object({{"kind", effective_bstyle}});
         extra.push_back(std::move(op));
     }
     if (core::truthy_at(plan, "spread")) {  // (見開き: this page and the next one are one picture)

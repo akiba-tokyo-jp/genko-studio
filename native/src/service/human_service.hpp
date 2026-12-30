@@ -32,6 +32,7 @@ struct OfficialExport {
     std::string area = "bleed";
     std::string color = "auto";
     std::string icc;
+    std::vector<std::int64_t> pages;  // empty: all pages (official export); non-empty: subset export
     // C++: the dots of a black and white page's greys, as export_print takes them (Python passes False here: its
     // `screen` is overwritten by whether the format is for screens, so a given screen is never used; SPEC COMP-01a).
     std::optional<core::Json> screen;

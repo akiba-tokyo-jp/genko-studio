@@ -315,6 +315,190 @@ Json location_of(const core::Document& doc, const Json& location_id) {
     return Json();
 }
 
+int cardinal_index(const std::string& dir) {
+    if (dir == "north") return 0;
+    if (dir == "east") return 1;
+    if (dir == "south") return 2;
+    if (dir == "west") return 3;
+    return -1;
+}
+
+const char* cardinal_ja(int idx) {
+    static const char* const kNames[] = {"北側", "東側", "南側", "西側"};
+    return kNames[(idx % 4 + 4) % 4];
+}
+
+// P2: Convert location.spatial + camera_facing into strict viewer-relative left/right/back/front spatial instructions.
+std::pair<std::string, std::string> spatial_anchor_words(const Json& location, const std::string& cam_dir) {
+    if (!location.is_object()) return {};
+    const Json sp = py_get(location, "spatial");
+    if (!sp.is_object()) return {};
+    const std::array<std::string, 4> walls{
+        core::py_strip(py_str(core::py_or(py_get(sp, "north"), Json("")))),
+        core::py_strip(py_str(core::py_or(py_get(sp, "east"), Json("")))),
+        core::py_strip(py_str(core::py_or(py_get(sp, "south"), Json("")))),
+        core::py_strip(py_str(core::py_or(py_get(sp, "west"), Json("")))),
+    };
+    if (walls[0].empty() && walls[1].empty() && walls[2].empty() && walls[3].empty()) return {};
+    const std::string furn = core::py_strip(py_str(core::py_or(py_get(sp, "furniture_facing"), Json(""))));
+    const int cam = cardinal_index(cam_dir);
+    const int furn_idx = cardinal_index(furn);
+
+    std::vector<std::string> ja_bits, en_bits;
+    if (cam >= 0) {
+        const std::string& back_wall = walls[static_cast<std::size_t>(cam)];
+        const std::string& right_wall = walls[static_cast<std::size_t>((cam + 1) % 4)];
+        const std::string& near_wall = walls[static_cast<std::size_t>((cam + 2) % 4)];
+        const std::string& left_wall = walls[static_cast<std::size_t>((cam + 3) % 4)];
+        if (!back_wall.empty()) {
+            ja_bits.push_back("画面奥（正面背景）は" + back_wall);
+            en_bits.push_back("background straight ahead: " + back_wall);
+        }
+        if (!left_wall.empty()) {
+            ja_bits.push_back("画面左側は" + left_wall);
+            en_bits.push_back("on viewer's LEFT: " + left_wall);
+        }
+        if (!right_wall.empty()) {
+            ja_bits.push_back("画面右側は" + right_wall);
+            en_bits.push_back("on viewer's RIGHT: " + right_wall);
+        }
+        if (!near_wall.empty()) {
+            ja_bits.push_back("カメラ背面（手前側・画面外）は" + near_wall);
+            en_bits.push_back("behind camera (foreground/off-screen): " + near_wall);
+        }
+        if (furn_idx >= 0) {
+            const int rel = (furn_idx - cam + 4) % 4;
+            const char* rel_ja = rel == 0   ? "画面奥方向"
+                                 : rel == 1 ? "画面右方向（奥の壁とは直角）"
+                                 : rel == 2 ? "カメラ手前方向"
+                                            : "画面左方向（奥の壁とは直角）";
+            const char* rel_en = rel == 0   ? "facing away toward the background"
+                                 : rel == 1 ? "facing viewer's RIGHT (perpendicular to the back wall, NOT facing the back wall)"
+                                 : rel == 2 ? "facing forward toward the camera"
+                                            : "facing viewer's LEFT (perpendicular to the back wall, NOT facing the back wall)";
+            const std::string target_wall =
+                !walls[static_cast<std::size_t>(furn_idx)].empty() ? "（" + walls[static_cast<std::size_t>(furn_idx)] + "の側）" : std::string();
+            ja_bits.push_back("机・椅子などの家具正面は必ず" + std::string(rel_ja) + target_wall + "を向く");
+            en_bits.push_back(std::string("desks/furniture strictly ") + rel_en);
+        }
+    } else {
+        for (int d = 0; d < 4; ++d) {
+            if (!walls[static_cast<std::size_t>(d)].empty()) {
+                ja_bits.push_back(std::string(cardinal_ja(d)) + "=" + walls[static_cast<std::size_t>(d)]);
+                en_bits.push_back(std::string(d == 0 ? "North=" : d == 1 ? "East=" : d == 2 ? "South=" : "West=") + walls[static_cast<std::size_t>(d)]);
+            }
+        }
+        if (furn_idx >= 0) {
+            const std::string target_wall =
+                !walls[static_cast<std::size_t>(furn_idx)].empty() ? walls[static_cast<std::size_t>(furn_idx)] : std::string(cardinal_ja(furn_idx));
+            ja_bits.push_back("机・椅子の正面は" + target_wall + "の方向（他の壁とは直角／反対の位置関係を厳守）");
+            en_bits.push_back("desks/chairs strictly face toward " + target_wall);
+        }
+    }
+    if (ja_bits.empty()) return {};
+    std::string ja_out = "【空間アンカー（左右反転・家具向き破綻禁止）】";
+    for (std::size_t i = 0; i < ja_bits.size(); ++i) ja_out += (i ? "、" : "") + ja_bits[i];
+    ja_out += "。";
+    std::string en_out = "Spatial anchor (strict, do NOT flip left/right walls or furniture orientation): ";
+    for (std::size_t i = 0; i < en_bits.size(); ++i) en_out += (i ? "; " : "") + en_bits[i];
+    en_out += ".";
+    return {std::move(ja_out), std::move(en_out)};
+}
+
+std::string effective_camera_facing(const core::Document& doc, const core::Page& page, const core::Frame& frame, const Json& panel) {
+    if (const Json own = py_get(panel, "camera_facing"); own.is_string() && !own.get<std::string>().empty()) {
+        return own.get<std::string>();
+    }
+    const Json loc_id = py_get(panel, "location_id");
+    if (!py_truthy(loc_id)) return {};
+    std::string last;
+    for (const auto& pg_ptr : doc.pages) {
+        for (const core::Frame* lf : pg_ptr->leaf_frames()) {
+            if (pg_ptr->id == page.id && lf->id == frame.id) return last;
+            const Json other = lf->panel && py_truthy(*lf->panel) ? *lf->panel : Json::object();
+            if (!core::py_equals(py_get(other, "location_id"), loc_id)) continue;
+            const Json cf = py_get(other, "camera_facing");
+            if (cf.is_string() && !cf.get<std::string>().empty()) last = cf.get<std::string>();
+        }
+    }
+    return last;
+}
+
+std::pair<std::string, std::string> props_state_words(const core::Document& doc, const core::Page& page, const core::Frame& frame,
+                                                      const Json& panel, const PyDict& known_props) {
+    std::vector<std::pair<std::string, Json>> active;
+    const auto upsert = [&active](const std::string& id, const Json& entry) {
+        for (auto& [k, v] : active) {
+            if (k == id) {
+                v = entry;
+                return;
+            }
+        }
+        active.emplace_back(id, entry);
+    };
+    const std::vector<Json> panel_props = core::iterate(core::py_or(py_get(panel, "props"), Json::array()));
+    const auto wanted_here = [&panel_props](const std::string& id) {
+        return std::any_of(panel_props.begin(), panel_props.end(), [&id](const Json& p) { return p.is_string() && p.get<std::string>() == id; });
+    };
+    const Json loc_id = py_get(panel, "location_id");
+    if (py_truthy(loc_id) && !panel_props.empty()) {
+        bool reached = false;
+        for (const auto& pg_ptr : doc.pages) {
+            for (const core::Frame* lf : pg_ptr->leaf_frames()) {
+                if (pg_ptr->id == page.id && lf->id == frame.id) {
+                    reached = true;
+                    break;
+                }
+                const Json other = lf->panel && py_truthy(*lf->panel) ? *lf->panel : Json::object();
+                if (!core::py_equals(py_get(other, "location_id"), loc_id)) continue;
+                for (const Json& ps : core::iterate(core::py_or(py_get(other, "props_state"), Json::array()))) {
+                    if (!ps.is_object() || !py_get(ps, "id").is_string()) continue;
+                    const std::string pid = py_get(ps, "id").get<std::string>();
+                    if (wanted_here(pid)) upsert(pid, ps);
+                }
+            }
+            if (reached) break;
+        }
+    }
+    for (const Json& ps : core::iterate(core::py_or(py_get(panel, "props_state"), Json::array()))) {
+        if (ps.is_object() && py_get(ps, "id").is_string()) upsert(py_get(ps, "id").get<std::string>(), ps);
+    }
+    if (active.empty()) return {};
+
+    std::vector<std::string> ja_bits, en_bits;
+    for (const auto& [pid, ps] : active) {
+        const Json* prop = known_props.find(Json(pid));
+        const std::string label = prop != nullptr && prop->is_object() ? py_str(py_get(*prop, "name", Json(pid))) : pid;
+        const Json cnt = py_get(ps, "count");
+        const Json st = py_get(ps, "state");
+        std::string jb = label + ": ";
+        std::string eb = pid + ": ";
+        if (cnt.is_number_integer()) {
+            const std::string n = std::to_string(cnt.get<std::int64_t>());
+            jb += "正確に" + n + "個/羽（増減厳禁）";
+            eb += "EXACT count = " + n + " (do not add or omit any)";
+        }
+        if (st.is_string() && !st.get<std::string>().empty()) {
+            if (cnt.is_number_integer()) {
+                jb += "・状態=" + st.get<std::string>();
+                eb += ", state: " + st.get<std::string>();
+            } else {
+                jb += st.get<std::string>();
+                eb += "state: " + st.get<std::string>();
+            }
+        }
+        ja_bits.push_back(std::move(jb));
+        en_bits.push_back(std::move(eb));
+    }
+    std::string ja_out = "【小道具・員数整合（厳守）】";
+    for (std::size_t i = 0; i < ja_bits.size(); ++i) ja_out += (i ? "／" : "") + ja_bits[i];
+    ja_out += "。";
+    std::string en_out = "Prop count/state continuity (strict): ";
+    for (std::size_t i = 0; i < en_bits.size(); ++i) en_out += (i ? "; " : "") + en_bits[i];
+    en_out += ".";
+    return {std::move(ja_out), std::move(en_out)};
+}
+
 std::pair<Json, std::vector<std::string>> panel_prompt(const core::Document& doc, const core::Page& page, const core::Frame& frame,
                                                        const std::vector<Json>& keep01, const Json& instruction) {
     const Json v = book_vocab(doc, page.spec.expression);
@@ -372,6 +556,18 @@ std::pair<Json, std::vector<std::string>> panel_prompt(const core::Document& doc
                                                          : py_str(name) + " (in Japanese: " + py_str(py_get(location, "desc", Json(""))) + ")";
         en.push_back("Setting: " + where_en + (py_truthy(time) ? ", " + py_str(time["en"]) : std::string()) + ".");
         if (py_truthy(time)) tags.push_back(time["tags"]);
+        const auto [sp_ja, sp_en] = spatial_anchor_words(location, effective_camera_facing(doc, page, frame, panel));
+        if (!sp_ja.empty()) {
+            ja.push_back(sp_ja);
+            en.push_back(sp_en);
+        }
+    }
+    {
+        const auto [ps_ja, ps_en] = props_state_words(doc, page, frame, panel, known_props);
+        if (!ps_ja.empty()) {
+            ja.push_back(ps_ja);
+            en.push_back(ps_en);
+        }
     }
     for (const Json& c : cast) {
         const Json* found = chars.find(py_get(c, "id"));
@@ -1145,9 +1341,11 @@ Pack build(const core::Document& doc, const fs::path& project, Options o) {
         const Json id = util::item(location, "id");
         const Json name = py_get(location, "name", id);
         const Json name_en = core::py_or(py_get(location, "name_en"), name);
+        const auto [sp_ja, sp_en] = spatial_anchor_words(location, "");
         prompt = Json::object({{"ja", v["style"]["ja"].get<std::string>() + "背景美術: " + py_str(name) + "（" + py_str(py_get(location, "desc", Json(""))) +
-                                          "）。人物は描かない。"},
-                               {"en", v["style"]["en"].get<std::string>() + " Background art of " + py_str(name_en) + ", no people."},
+                                          "）。人物は描かない。" + (sp_ja.empty() ? std::string() : " " + sp_ja)},
+                               {"en", v["style"]["en"].get<std::string>() + " Background art of " + py_str(name_en) + ", no people." +
+                                          (sp_en.empty() ? std::string() : " " + sp_en)},
                                {"tags", v["style"]["tags"].get<std::string>() + ", scenery, background, no humans"}});
         target = Json::object({{"location_id", id}, {"label", "location:" + py_str(id)}});
         avoid = avoid_of(doc, {}, Json(), doc.spec.expression);

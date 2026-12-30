@@ -68,8 +68,9 @@ bool is_blank(const core::Document& doc, const core::Page& page);
 // layout.clear_page(episode, page, agent=…): the lines deleted and the panels merged back (or the drawn panels set back
 // to the basic frame), applied to `work`; the ops.
 Json clear_page(Work& work, std::size_t page, const std::string& agent);
-// layout.apply_layout(episode, page_index, plan, agent=…): split a blank page into the plan's panels (applied to
-// `work`). LayoutError for what the plan or the page does not allow; an op's ApplyError as Python lets it through.
-CompiledLayout apply_layout(Work& work, const Json& page_index, const Json& plan, const std::string& agent);
+// layout.apply_layout(episode, page_index, plan, agent=…, bible=…): split a blank page into the plan's panels (applied
+// to `work`). LayoutError for what the plan or the page does not allow; an op's ApplyError as Python lets it through.
+CompiledLayout apply_layout(Work& work, const Json& page_index, const Json& plan, const std::string& agent,
+                            const Json& bible = Json());
 
 }  // namespace genko::service::layout
